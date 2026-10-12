@@ -1,0 +1,4 @@
+{
+  "description": "file-browser の hooks module",
+  "modules": ["./register.js"]
+}

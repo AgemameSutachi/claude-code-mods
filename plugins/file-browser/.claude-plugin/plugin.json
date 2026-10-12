@@ -1,0 +1,7 @@
+{
+  "name": "file-browser",
+  "version": "0.1.0",
+  "description": "作業ディレクトリのファイルをペインに一覧し、文字のファイルは中で見て、ほかは既定のアプリで開く（/files）",
+  "author": { "name": "AgemameSutachi" },
+  "license": "MIT"
+}

@@ -1,0 +1,17 @@
+{
+  "name": "sutachi-mods",
+  "owner": { "name": "AgemameSutachi" },
+  "description": "Claude Desktop（Windows）の Code タブで使う mod: ファイル一覧（file-browser）とセッションごとのメモ（session-memo）",
+  "plugins": [
+    {
+      "name": "file-browser",
+      "source": "./plugins/file-browser",
+      "description": "作業ディレクトリのファイルをペインに一覧し、文字のファイルは中で見て、ほかは既定のアプリで開く"
+    },
+    {
+      "name": "session-memo",
+      "source": "./plugins/session-memo",
+      "description": "セッションごとのメモをメモ帳で書き、先頭の1行を入力欄の上に出す"
+    }
+  ]
+}

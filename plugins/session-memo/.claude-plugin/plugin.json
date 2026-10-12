@@ -1,0 +1,7 @@
+{
+  "name": "session-memo",
+  "version": "0.1.0",
+  "description": "セッションごとのメモをメモ帳で書き、先頭の1行を入力欄の上に出す（/memo）",
+  "author": { "name": "AgemameSutachi" },
+  "license": "MIT"
+}
