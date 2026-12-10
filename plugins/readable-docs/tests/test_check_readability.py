@@ -469,6 +469,144 @@ def test_many_unclosed_fences_are_fast(raw):
     assert time.perf_counter() - t < 2
 
 
+@pytest.mark.parametrize(
+    "raw, lines",
+    [
+        ("本文です。\n\n```\nコード\n", [3]),
+        # 前付け（front matter）の行も数えて、ファイルの行番号で示す
+        ("---\ntitle: x\n---\n本文です。\n\n```\nコード\n", [6]),
+        # 閉じた囲みの後の閉じない囲み。閉じない囲みの中の開きの形の行は、新しい囲みではない
+        ("```\na\n```\n\n~~~\nb\n```\n", [5]),
+        ("本文です。\n```", [2]),
+    ],
+)
+def test_unclosed_fence_is_reported(raw, lines):
+    assert md(raw).unclosed_fences == lines
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "```\nコード\n```\n",
+        "```\nコード\n```",
+        # 引用の外に出て終わる囲みは閉じたものとする（CommonMark と同じ）
+        "> ```\n> コード\n\n本文です。\n",
+        # HTML のコメントの中の ``` は囲みではない
+        "前です。\n<!--\n```\n-->\n\n本文です。\n",
+        # 引用の中の囲みは、文書の終わりの改行の有無によらず報告しない
+        "> ```\n> a\n> 本文です。",
+        "> ```\n> a\n> 本文です。\n",
+    ],
+)
+def test_closed_fence_is_not_reported(raw):
+    assert md(raw).unclosed_fences == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # 箇条書きの印と同じ行で開いた囲み
+        "1. ```bash\n   ls\n   ```\n\n本文です。\n",
+        "- ```\n  code\n  ```\n\n本文です。\n",
+        "> 1. ```\n>    ls\n>    ```\n\n本文です。\n",
+    ],
+)
+def test_fence_on_list_marker_line(raw):
+    ex = md(raw)
+    assert ex.unclosed_fences == []
+    assert "本文です。" in ex.prose and "ls" not in ex.prose and "code" not in ex.prose
+
+
+def test_indented_backticks_outside_list_are_not_fence():
+    # 箇条書きの外で4字下げした ``` は字下げしたコードの中の字
+    ex = md("本文です。\n\n    ```\n    例\n\n本文の続きです。\n")
+    assert ex.unclosed_fences == []
+    assert "本文の続きです。" in ex.prose
+    # 箇条書きの中の字下げした囲みは、これまでどおり囲み
+    ex = md("1. 手順です。\n\n    ```\n    台本\n    ```\n\n本文です。\n")
+    assert ex.unclosed_fences == [] and "台本" not in ex.prose
+
+
+@pytest.mark.parametrize(
+    "raw, unclosed, kinds",
+    [
+        # 箇条書きの項目の中の閉じない囲みは、字下げの無い行（項目の終わり）で終わる
+        ("- ```\n  code\n\n後ろの本文です。\n", [], ["code", "para"]),
+        ("1. 手順です。\n   ```\n   code\n\n後ろの本文です。\n", [], ["list", "code", "para"]),
+        # 項目の中身より浅い字下げの閉じの形の行は、項目を終わらせ、新しい囲みを開く
+        ("1. ```\n   ls\n```\n", [3], ["code", "code"]),
+        # 以下は字下げしたコード（囲みではない）。字下げしたコードは本文から外さない決めごとなので、
+        # 塊の種類は比べず、囲みとして取らないことと後ろの本文が残ることだけを見る
+        # 字下げしたコードの中の「- ```」
+        ("本文です。\n\n    - ```\n    code\n\n後ろの本文です。\n", [], None),
+        # 横線「- - -」は箇条書きではない
+        ("- - -\n\n    ```\n    code\n\n後ろの本文です。\n", [], None),
+        # 引用の中の箇条書きは、引用の外では続かない
+        ("> - a\n\n    ```\n    code\n\n後ろの本文です。\n", [], None),
+    ],
+)
+def test_fence_and_list_boundaries(raw, unclosed, kinds):
+    ex = md(raw)
+    assert ex.unclosed_fences == unclosed
+    if kinds is not None:
+        assert [k for k, _ in cr.classify_blocks(ex.prose)] == kinds
+    else:
+        assert len(cr._take_fences(raw)[1]) == 0
+    assert "後ろの本文です。" in ex.prose or "後ろ" not in raw
+
+
+@pytest.mark.parametrize(
+    "raw, unclosed",
+    [
+        # 項目の中身より浅く字下げした閉じの形の行は、項目を終わらせ、文書の頭の位置で新しい囲みを開く
+        ("1. ```bash\n   ls\n  ```\n\n本文です。\n", [3]),
+        ("- 手順\n\n  ```bash\n  ls\n ```\n\n本文です。\n", [5]),
+        # 字下げして開いた項目の中の囲みは、項目の中身の位置より浅い行（項目の終わり）で終わる
+        ("- a\n  - b\n\n    ```\n    code\n  - c 本文です。\n", []),
+        ("10. a\n\n    ```\n    x\n   本文です。\n", []),
+        ("- a\n  ```\n  x\n 本文です。\n", []),
+    ],
+)
+def test_fence_ends_at_item_content_column(raw, unclosed):
+    assert md(raw).unclosed_fences == unclosed
+
+
+def test_gt_inside_list_fence_does_not_end_item():
+    # 囲みの中の「> /dev/null」の「>」は引用の印ではない（項目を終わらせない）
+    raw = "1. 手順です。\n   ```\n   ls \\\n     > /dev/null\n   ```\n   続きです。\n\n後ろの本文です。\n"
+    ex = md(raw)
+    assert ex.unclosed_fences == []
+    assert len(cr._take_fences(raw)[1]) == 1
+    assert "/dev/null" not in ex.prose and "続きです。" in ex.prose and "後ろの本文です。" in ex.prose
+
+
+def test_fence_after_quote_marker_space():
+    # 「>」の後の空白1字は引用の印の一部なので、「>    ```」は字下げ3字の囲み
+    ex = md("> 本文です。\n>\n>    ```\n>    コードの中です。\n>    ```\n")
+    assert "コードの中です" not in ex.prose
+
+
+def test_unclosed_fence_with_no_prose_before(tmp_path, capsys):
+    f = tmp_path / "a.md"
+    f.write_text("```\ncode\n\n# 題\n\n本文です。\n", encoding="utf-8")
+    cr.main([str(f)])
+    out = capsys.readouterr().out
+    assert "閉じていない囲みより前に本文が無い" in out
+    assert "JavaScript" not in out
+
+
+def test_unclosed_fence_warning_in_output(tmp_path, capsys):
+    f = tmp_path / "a.md"
+    f.write_text("# 題\n\n本文です。\n\n```\nコード\n\n## 次の節\n\n残りの本文です。\n", encoding="utf-8")
+    assert cr.main([str(f)]) == 0
+    out = capsys.readouterr().out
+    assert "閉じていないコードの囲み（コードブロック）があります（5行目で開いたもの）" in out
+    # 閉じた囲みだけの資料では出ない
+    f.write_text("# 題\n\n本文です。\n\n```\nコード\n```\n", encoding="utf-8")
+    cr.main([str(f)])
+    assert "閉じていない" not in capsys.readouterr().out
+
+
 def test_diagram_fence_inside_quote_is_figure():
     assert md("> ```mermaid\n> graph TD; A-->B\n> ```\n").figures == 1
 

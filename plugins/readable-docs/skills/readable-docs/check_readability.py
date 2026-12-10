@@ -280,6 +280,7 @@ class Report:
     same_ending_runs: list[tuple[str, int, str]] = field(default_factory=list)  # （文末, 続いた数, 最初の文）
     label_bullets: int = 0
     banned: list[tuple[str, str]] = field(default_factory=list)  # （言い回し, 前後の字）
+    unclosed_fences: list[int] = field(default_factory=list)  # 閉じないコードの囲みの開きの行番号（1始まり）
 
 
 @dataclass
@@ -288,6 +289,7 @@ class Extracted:
 
     prose は文として数える本文（見出しは「# 」、箇条書きは「- 」、表の欄は「| 」を頭に付けた行）。
     raw_text はコードの中身も含めた字（内輪の言葉の数え用）。
+    unclosed_fences は閉じないコードの囲みの開きの行番号（ファイルの1行目を1とする）。
     """
 
     prose: str
@@ -295,6 +297,7 @@ class Extracted:
     figures: int = 0
     tables: int = 0
     label_bullets: int = 0
+    unclosed_fences: list[int] = field(default_factory=list)
 
 
 # --- HTML ------------------------------------------------------------------
@@ -462,7 +465,12 @@ def _extract_html(raw: str) -> Extracted:
 
 _FRONT_MATTER = re.compile(r"\A---\n(?:[A-Za-z_][\w-]*:.*\n|[ \t].*\n)+---\n")
 # コードの囲みの開きの行と閉じの行。字下げした囲み（箇条書きの中）と、引用（>）の中の囲みも見る
-_FENCE_OPEN = re.compile(r"^((?:[ \t]*>)*)[ \t]*(`{3,}|~{3,})")
+# 開きの行は、箇条書きの印と同じ行（「1. ```」「- ```」）に書いたものも見る。group(2) は字下げ
+_FENCE_OPEN = re.compile(r"^((?:[ \t]*>)*)([ \t]*)((?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})")
+# 箇条書きの項目の行（引用の印の後）
+_LIST_ITEM = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
+# 箇条書きの項目の行の頭（字下げ・印・後ろの空白）。この幅が項目の中身の始まる位置
+_LIST_ITEM_HEAD = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]*")
 _FENCE_CLOSE = re.compile(r"^((?:[ \t]*>)*)[ \t]*(`{3,}|~{3,})[ \t]*$")
 # HTML のコメントの塊の始まり（行の頭の「<!--」）
 _COMMENT_START = re.compile(r"^[ \t]{0,3}(?:>[ \t]?)*<!--")
@@ -490,22 +498,50 @@ _MD_HTML_BLOCK = re.compile(
 BOX_ITEM = "•"
 
 
-def _take_fences(raw: str) -> tuple[str, list[str]]:
-    """コードの囲みを1行のコードの印に置き換え、（置き換えた本文, 囲みの中身の一覧）を返す。
+def _indent_width(line: str) -> int:
+    """行の頭の字下げの幅（タブは4字の位置まで）。"""
+    return len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip(" "))
+
+
+def _take_fences(raw: str) -> tuple[str, list[str], list[int]]:
+    """コードの囲みを1行のコードの印に置き換え、（置き換えた本文, 囲みの中身の一覧, 閉じない囲みの開きの行）を返す。
+
+    閉じない囲みの開きの行は、raw の何行目か（0始まり）。
 
     行を上から1回だけ読む（閉じない囲みが多くても遅くならない）。CommonMark と同じく:
     - 閉じの行は、開きと同じ字（` か ~）で同じ数以上・後ろに字が無く・引用の深さ（> の数）が開きと同じ行。
       外側の囲みの中に書いた「> ```」は、深さが違うので中身として読む。
     - 引用の中の囲みは、引用の深さが浅くなった所（引用の外に出た所）で終わる。
-    - 閉じない囲みは、文書の終わりまでコード。
+    - 閉じない囲みは、文書の終わりまでコード。引用の中の囲みは引用の終わりまで、箇条書きの項目の中の囲みは
+      項目の終わりまでなので、閉じないとは言わない。
+    - 箇条書きの外で4字以上字下げした ``` は、字下げしたコードの中の字で、囲みではない。
     """
     lines = raw.split("\n")
     out: list[str] = []
     fences: list[str] = []
+    unclosed: list[int] = []
     # 「-->」のある最後の行。これより後の「<!--」は閉じないので、コメントとして扱わない
     last_close = max((n for n, ln in enumerate(lines) if "-->" in ln), default=-1)
+    in_list = False  # 箇条書きの中か（字下げした続きの行も含む）
+    left_item = False  # 直前の囲みが、箇条書きの項目の終わりで終わったか
+    item_content = 0  # 直前の箇条書きの項目の、中身の始まる位置（印と後ろの空白の幅）
+    prev_quote = 0
     i = 0
     while i < len(lines):
+        body = _QUOTE_PREFIX.sub("", lines[i])
+        quote = lines[i][: len(lines[i]) - len(body)].count(">")
+        if quote != prev_quote:
+            in_list = False  # 引用に入った・出たときは、箇条書きも終わる
+        prev_quote = quote
+        # 引用の印の後の字下げ（「> 」の空白1字は印の一部）
+        indent = _indent_width(body)
+        if _LIST_ITEM.match(body) and not _HR.match(body) and (in_list or indent < 4):
+            in_list = True
+            item_content = len(_LIST_ITEM_HEAD.match(body).group(0).expandtabs(4))
+        elif left_item or (body.strip() and not indent):
+            # 項目の終わりで囲みが終わった行（項目の中身より浅い字下げの行）は、もう項目の中ではない
+            in_list = False
+        left_item = False
         # HTML のコメントの中は囲みを探さない（コメントの中の閉じない ``` で後ろが全部コードにならないように）。
         # CommonMark と同じく、コメントの塊は行の頭（引用の印の後も含む）の「<!--」で始まるものだけ。
         # 行の途中やインラインコードの中の「<!--」は塊を始めない
@@ -521,26 +557,45 @@ def _take_fences(raw: str) -> tuple[str, list[str]]:
             continue
         m = _FENCE_OPEN.match(lines[i])
         # ` の囲みの開きの行の続き（言語名など）に ` があるものは、囲みではない
-        if not m or (m.group(2)[0] == "`" and "`" in lines[i][m.end() :]):
+        indented_code = bool(m) and not in_list and indent >= 4
+        if not m or indented_code or (m.group(4)[0] == "`" and "`" in lines[i][m.end() :]):
             out.append(lines[i])
             i += 1
             continue
         depth = m.group(1).count(">")
-        fence = m.group(2)
+        fence = m.group(4)
+        # 箇条書きの項目の中の囲みは、項目の中身より浅い字下げの行（項目の終わり）で終わる。
+        # 印と同じ行で開いたものは印の後ろの位置、字下げして開いたものは直前の項目の中身の位置
+        # （囲みの字下げのほうが浅ければその字下げ）より浅い行を、項目の終わりとみなす
+        if m.group(3):
+            item_indent = indent + len(m.group(3).expandtabs(4))
+        else:
+            item_indent = min(indent, item_content) if in_list and indent else 0
         j = i + 1
+        closed = False
         while j < len(lines):
             line_depth = len(re.match(r"(?:[ \t]*>)*", lines[j]).group(0).replace(" ", "").replace("\t", ""))
             if depth and line_depth < depth:
+                closed = True
                 break  # 引用の外に出たので、囲みはここで終わる（この行は囲みに入れない）
+            # 開きと同じ深さの引用の印だけを外す（コードの中の「> /dev/null」の「>」は中身の字）
+            bj = re.sub(r"^(?:[ \t]*>[ \t]?){%d}" % depth, "", lines[j]) if depth else lines[j]
+            if item_indent and bj.strip() and _indent_width(bj) < item_indent:
+                closed = True
+                left_item = True
+                break  # 箇条書きの項目が終わったので、囲みもここで終わる
             c = _FENCE_CLOSE.match(lines[j])
             if c and c.group(1).count(">") == depth and c.group(2)[0] == fence[0] and len(c.group(2)) >= len(fence):
                 j += 1
+                closed = True
                 break
             j += 1
+        if not closed and not depth:
+            unclosed.append(i)
         fences.append("\n".join(lines[i:j]))
         out.append(CODE_MARK)
         i = j
-    return "\n".join(out), fences
+    return "\n".join(out), fences, unclosed
 
 
 def _html_block_to_lines(m: re.Match) -> str:
@@ -625,8 +680,11 @@ def _mark_table_rows(raw: str) -> tuple[str, int]:
 
 def _extract_markdown(raw: str) -> Extracted:
     raw = raw.replace("\r\n", "\n")
-    raw = _FRONT_MATTER.sub("", raw, count=1)
-    raw, fences = _take_fences(raw)
+    fm = _FRONT_MATTER.match(raw)
+    # 外した前付け（front matter）の行の数。閉じない囲みの行番号をファイルの行番号に戻すのに使う
+    fm_lines = fm.group(0).count("\n") if fm else 0
+    raw = raw[fm.end() :] if fm else raw
+    raw, fences, unclosed = _take_fences(raw)
     raw = _HTML_COMMENT.sub("", raw)
     # 図: 画像・埋め込みの img/svg・図を描くコードの囲み（mermaid など）。コードの中の画像は数えない
     no_code = _INLINE_CODE.sub("", raw)
@@ -664,6 +722,7 @@ def _extract_markdown(raw: str) -> Extracted:
         figures=figures,
         tables=tables,
         label_bullets=label_bullets,
+        unclosed_fences=[n + fm_lines + 1 for n in unclosed],
     )
 
 
@@ -873,6 +932,7 @@ def analyze(extracted: Extracted | str, max_sentence: int) -> Report:
     rep.figures = extracted.figures
     rep.tables = extracted.tables
     rep.label_bullets = extracted.label_bullets
+    rep.unclosed_fences = extracted.unclosed_fences
     rep.limiting = _limiting_count(blocks)
     rep.same_ending_runs = _same_ending_runs(paras)
     for phrase in BANNED_PHRASES:
@@ -904,7 +964,21 @@ def render(path: Path, rep: Report, max_chars: int, max_sentence: int) -> str:
     must: list[str] = []
     note: list[str] = []
 
-    if rep.chars == 0:
+    if rep.unclosed_fences:
+        where = "・".join(f"{n}行目" for n in rep.unclosed_fences[:5])
+        more = f" ほか {len(rep.unclosed_fences) - 5} か所" if len(rep.unclosed_fences) > 5 else ""
+        must.append(
+            f"閉じていないコードの囲み（コードブロック）があります（{where}{more}で開いたもの）。"
+            "表示では、そこから文書の終わりまでがコードになります。この結果の数えにも、その後ろの本文は入っていません。"
+            "コードの終わりに、開きの行と同じ字（` か ~）を同じ数以上並べた行を足してから、もう一度数えてください。"
+            "その行を閉じのつもりで書いたのなら、原因は次のどちらかです。"
+            "（1）前の囲みの中に ``` を書いて、そこで先に閉じた。外側の囲みの開きと閉じを ```` （4つ）にしてください。"
+            "（2）箇条書きの中で開いた囲みの閉じを、開きの ``` より浅く字下げした。開きと同じ位置まで字下げしてください。"
+        )
+
+    if rep.chars == 0 and rep.unclosed_fences:
+        must.append("閉じていない囲みより前に本文が無いため、本文が0字と数えられました。")
+    elif rep.chars == 0:
         must.append(
             "本文が見つかりません。JavaScript で中身を描くページや、コードだけのファイルではありませんか。"
             "その場合は、描いた後の画面で確かめてください。"
