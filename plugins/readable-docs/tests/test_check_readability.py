@@ -286,6 +286,57 @@ def test_markdown_figures_and_tables():
     assert ex.figures == 2 and ex.tables == 1
 
 
+@pytest.mark.parametrize(
+    "tag, expected",
+    [
+        ('<svg aria-hidden="true"></svg>', 0),
+        ('<svg role="presentation"></svg>', 0),
+        ('<svg width="16" height="16"></svg>', 0),
+        ('<svg width="24px" height="32"></svg>', 0),
+        ('<img src="i.png" alt="">', 0),
+        ('<svg width="16"></svg>', 1),  # 高さが無ければ大きさで判定しない
+        ('<svg width="16" height="100%"></svg>', 1),
+        ('<svg width="320" height="200"></svg>', 1),
+        ('<img src="a.png" alt="売上の推移">', 1),
+        ('<img src="a.png">', 1),
+        # 大きさが 32 を超えると分かれば、飾りの印があっても図に数える
+        ('<img src="chart.png" alt="" width="640" height="480">', 1),
+        ('<svg aria-hidden="true" width="400"></svg>', 1),
+        ('<img src="a.png" alt="a > b の図">', 1),
+        ('<svg width="300" height="200" viewBox="0 0 3 2"/>', 1),
+    ],
+)
+def test_decoration_icons_are_not_figures(tag, expected):
+    assert html("<p>本文です。</p>" + tag).figures == expected
+    assert md("本文です。\n\n" + tag + "\n").figures == expected
+
+
+def test_self_closing_decoration_img():
+    assert html('<img src="i.png" width="16" height="16"/>').figures == 0
+    assert md('<img src="i.png" width="16" height="16"/>\n').figures == 0
+
+
+def test_table_rows_without_leading_pipe():
+    raw = "前の段落です。\n\n項目 | 説明\n--- | ---\n一 | いち\n二 | に\n\n後の段落です。\n"
+    ex = md(raw)
+    assert ex.tables == 1
+    rep = cr.analyze(ex, 80)
+    assert rep.paragraphs == 2
+    assert [k for k, _ in cr.classify_blocks(ex.prose)].count("table") == 3
+
+
+def test_list_right_after_table_ends_table():
+    ex = md("項目 | 説明\n--- | ---\n一 | いち\n- 箇条 a | b\n")
+    kinds = [k for k, _ in cr.classify_blocks(ex.prose)]
+    assert kinds.count("table") == 2 and kinds.count("list") == 1
+
+
+def test_pipe_in_paragraph_without_rule_is_not_table():
+    ex = md("a | b の形で書きます。\n")
+    assert ex.tables == 0
+    assert cr.analyze(ex, 80).paragraphs == 1
+
+
 def test_no_visuals_in_long_doc(tmp_path, capsys):
     f = tmp_path / "a.md"
     f.write_text("\n\n".join("文です。" * 10 for _ in range(30)), encoding="utf-8")

@@ -339,6 +339,33 @@ _BLOCK_TAGS = {
 _SKIP_TAGS = {"style", "script", "head", "title", "template", "noscript", "svg", "pre", "code"}
 
 
+# この大きさ（px）以下の img・svg はアイコンとみなし、図に数えない
+ICON_SIZE = 32
+
+
+def _is_decoration(tag: str, attrs: dict[str, str | None]) -> bool:
+    """img・svg が飾り（アイコン）かどうか。
+
+    大きさ（px）を先に見る。幅と高さがどちらも ICON_SIZE 以下なら飾り、どちらかが ICON_SIZE を超えるなら図とする。
+    大きさで決まらないときは、読み上げから外す印（aria-hidden="true"）・役割の印（role="presentation" か "none"）・
+    空の代替文（img の alt=""）が付いたものを飾りとする。
+    """
+    sizes = []
+    for key in ("width", "height"):
+        m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*", attrs.get(key) or "")
+        if m:
+            sizes.append(float(m.group(1)))
+    if any(s > ICON_SIZE for s in sizes):
+        return False
+    if len(sizes) == 2:
+        return True
+    if (attrs.get("aria-hidden") or "").strip().lower() == "true":
+        return True
+    if (attrs.get("role") or "").strip().lower() in ("presentation", "none"):
+        return True
+    return tag == "img" and attrs.get("alt") == ""
+
+
 class _TextParser(HTMLParser):
     """HTML から本文を取り出す。塊の要素の境目で改行し、地の改行は空白にする。
 
@@ -370,7 +397,7 @@ class _TextParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         if self.skip_depth == 0:
-            if tag in ("img", "svg", "canvas", "video"):
+            if tag in ("img", "svg", "canvas", "video") and not _is_decoration(tag, dict(attrs)):
                 self.figures += 1
             if tag == "table":
                 self.tables += 1
@@ -392,7 +419,7 @@ class _TextParser(HTMLParser):
                 self.p_depth += 1
 
     def handle_startendtag(self, tag, attrs):
-        if tag == "img" and self.skip_depth == 0:
+        if tag in ("img", "svg") and self.skip_depth == 0 and not _is_decoration(tag, dict(attrs)):
             self.figures += 1
         if tag in _BLOCK_TAGS:
             self._block_break(tag)
@@ -472,6 +499,45 @@ def _html_block_to_lines(m: re.Match) -> str:
     return "\n\n" + "\n".join(lines) + "\n\n"
 
 
+# Markdown の中に書いた img・svg の開きタグ
+# 属性の値の中の「>」でタグを切らないよう、引用符の中は読み飛ばす
+_HTML_FIGURE_TAG = re.compile(r"""(?i)<(?:img|svg)\b(?:[^>"']|"[^"]*"|'[^']*')*>""")
+
+
+def _count_html_figures(tag: str) -> int:
+    """img・svg の開きタグ1つを HTML の解析器に通し、図に数えるなら 1、飾りなら 0 を返す。"""
+    p = _TextParser()
+    p.feed(tag)
+    p.close()
+    return p.figures
+
+
+# 表を終わらせる塊の始まり（箇条書き・番号の箇条書き・見出し・引用）
+_BLOCK_START = re.compile(r"^[ \t]*(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|>)")
+
+
+def _mark_table_rows(raw: str) -> str:
+    """先頭に「|」の無い表の行に「|」を付ける。
+
+    GFM の表は行の頭と末尾の「|」を省ける。そのままだと表の行が段落として数えられるため、
+    区切り線の上の行（見出しの行）と、区切り線に続き「|」を含む行に「|」を補う。
+    空き行か、箇条書き・見出し・引用の行が来たら表は終わる。
+    """
+    lines = raw.split("\n")
+    in_table = False
+    for i, line in enumerate(lines):
+        if _TABLE_RULE.fullmatch(line):
+            if i > 0 and "|" in lines[i - 1] and not lines[i - 1].lstrip().startswith("|"):
+                lines[i - 1] = "| " + lines[i - 1].lstrip()
+            in_table = True
+        elif in_table and line.strip() and "|" in line and not _BLOCK_START.match(line):
+            if not line.lstrip().startswith("|"):
+                lines[i] = "| " + line.lstrip()
+        else:
+            in_table = False
+    return "\n".join(lines)
+
+
 def _extract_markdown(raw: str) -> Extracted:
     raw = raw.replace("\r\n", "\n")
     raw = _FRONT_MATTER.sub("", raw, count=1)
@@ -480,8 +546,9 @@ def _extract_markdown(raw: str) -> Extracted:
     raw = _HTML_COMMENT.sub("", raw)
     # 図: 画像・埋め込みの img/svg・図を描くコードの囲み（mermaid など）。コードの中の画像は数えない
     no_code = _INLINE_CODE.sub("", raw)
-    figures = len(_IMAGE.findall(no_code)) + len(re.findall(r"(?i)<(?:img|svg)\b", no_code))
+    figures = len(_IMAGE.findall(no_code)) + sum(_count_html_figures(t) for t in _HTML_FIGURE_TAG.findall(no_code))
     figures += sum(1 for f in fences if re.match(r"\s*(`{3,}|~{3,})\s*(mermaid|plantuml|dot|graphviz)", f))
+    raw = _mark_table_rows(raw)
     tables = len(_TABLE_RULE.findall(raw))
     label_bullets = len(_LABEL_BULLET_MD.findall(raw))
     for m in _MD_HTML_BLOCK.finditer(raw):
