@@ -337,6 +337,74 @@ def test_pipe_in_paragraph_without_rule_is_not_table():
     assert cr.analyze(ex, 80).paragraphs == 1
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "> | 項目 | 説明 |\n> | --- | --- |\n> | 一 | いち |\n",
+        "> 項目 | 説明\n> --- | ---\n> 一 | いち\n",
+        ">> | 項目 | 説明 |\n>> |---|---|\n>> | 一 | いち |\n",
+    ],
+)
+def test_table_inside_quote_is_table(raw):
+    ex = md(raw)
+    assert ex.tables == 1
+    kinds = [k for k, _ in cr.classify_blocks(ex.prose)]
+    assert kinds == ["table", "table"]
+
+
+def test_quote_after_table_in_quote_stays_quote():
+    ex = md("> | 項目 | 説明 |\n> | --- | --- |\n> | 一 | いち |\n>\n> 引用の文です。\n")
+    kinds = [k for k, _ in cr.classify_blocks(ex.prose)]
+    assert kinds == ["table", "table", "list"]
+
+
+@pytest.mark.parametrize(
+    "raw, kinds",
+    [
+        # 引用の外の表の直後に空き行なしで来た引用の行は、表の行ではない
+        ("| a | b |\n|---|---|\n| 1 | 2 |\n> 引用 a|b を書く。\n", ["table", "table", "list"]),
+        # 引用の中の表の直後の引用の外の行も、表の行ではない
+        ("> | a | b |\n> |---|---|\n> | 1 | 2 |\n本文 a|b です。\n", ["table", "table", "para"]),
+    ],
+)
+def test_table_ends_when_quote_changes(raw, kinds):
+    assert [k for k, _ in cr.classify_blocks(md(raw).prose)] == kinds
+
+
+def test_header_outside_quote_with_rule_inside_is_not_table():
+    # 見出しの行が引用の外で区切り線が引用の中なら、見出しの行を表の行に補わない
+    kinds = [k for k, _ in cr.classify_blocks(md("a | b\n> --- | ---\n> 1 | 2\n").prose)]
+    assert kinds[0] == "para"
+
+
+def test_many_unclosed_img_tags_are_fast():
+    import time
+
+    t = time.perf_counter()
+    md("<img src=a\n" * 5000)
+    assert time.perf_counter() - t < 2
+
+
+def test_hr_inside_quote_is_not_table():
+    ex = md("> 引用です。\n> ---\n")
+    assert ex.tables == 0
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        # 引用符で囲まない値に「'」が1つだけあっても、後ろの img を数え落とさない
+        ("<img src=a.png alt=it's>\n\n<img src=b.png>\n\n文の 'だけ' です。\n", 2),
+        ('<img src=a.png alt=say"hi>\n\n<img src=b.png>\n', 2),
+        # 引用符で囲んだ値の中の「>」と「'」はタグを切らない
+        ("<img src=\"a.png\" alt=\"it's a > b\">\n\n<img src='b.png' alt='x > y'>\n", 2),
+        ("<img src = \"a.png\" alt = ''>\n", 0),
+    ],
+)
+def test_html_figure_tag_with_stray_quote(raw, expected):
+    assert md(raw).figures == expected
+
+
 def test_no_visuals_in_long_doc(tmp_path, capsys):
     f = tmp_path / "a.md"
     f.write_text("\n\n".join("文です。" * 10 for _ in range(30)), encoding="utf-8")

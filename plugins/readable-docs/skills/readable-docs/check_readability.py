@@ -500,8 +500,10 @@ def _html_block_to_lines(m: re.Match) -> str:
 
 
 # Markdown の中に書いた img・svg の開きタグ
-# 属性の値の中の「>」でタグを切らないよう、引用符の中は読み飛ばす
-_HTML_FIGURE_TAG = re.compile(r"""(?i)<(?:img|svg)\b(?:[^>"']|"[^"]*"|'[^']*')*>""")
+# 属性の値の中の「>」でタグを切らないよう、「=」の直後の引用符の中は読み飛ばす。
+# 引用符で囲まない値の中の「'」（alt=it's）は、ただの字として読む。
+# 閉じない「<img」が多いと探すのが遅くなるので、引用符の外では次の「<」で探すのをやめる
+_HTML_FIGURE_TAG = re.compile(r"""(?i)<(?:img|svg)\b(?:=\s*"[^"]*"|=\s*'[^']*'|=(?!\s*["'])|[^<>=])*>""")
 
 
 def _count_html_figures(tag: str) -> int:
@@ -514,25 +516,43 @@ def _count_html_figures(tag: str) -> int:
 
 # 表を終わらせる塊の始まり（箇条書き・番号の箇条書き・見出し・引用）
 _BLOCK_START = re.compile(r"^[ \t]*(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|>)")
+# 引用の印（> を重ねたものも含む）
+_QUOTE_PREFIX = re.compile(r"^[ \t]*(?:>[ \t]?)+")
+
+
+def _as_table_row(body: str) -> str:
+    """表の行を、先頭に「|」の付いた形にする。"""
+    body = body.lstrip()
+    return body if body.startswith("|") else "| " + body
 
 
 def _mark_table_rows(raw: str) -> str:
-    """先頭に「|」の無い表の行に「|」を付ける。
+    """表の行を、先頭に「|」の付いた引用の印の無い形にそろえる。
 
     GFM の表は行の頭と末尾の「|」を省ける。そのままだと表の行が段落として数えられるため、
     区切り線の上の行（見出しの行）と、区切り線に続き「|」を含む行に「|」を補う。
-    空き行か、箇条書き・見出し・引用の行が来たら表は終わる。
+    引用（>）の中の表も、引用の印を外して表として数える（外さないと箇条書きに数えられる）。
+    空き行か、箇条書き・見出し・引用の行が来たら表は終わる。引用の中かどうかが変わったときも終わる
+    （引用の中の表の後の引用の外の行・引用の外の表の後の引用の行は、表の行ではない）。
     """
     lines = raw.split("\n")
     in_table = False
+    table_quote = ""
     for i, line in enumerate(lines):
-        if _TABLE_RULE.fullmatch(line):
-            if i > 0 and "|" in lines[i - 1] and not lines[i - 1].lstrip().startswith("|"):
-                lines[i - 1] = "| " + lines[i - 1].lstrip()
+        m = _QUOTE_PREFIX.match(line)
+        quote = m.group(0).replace(" ", "").replace("\t", "") if m else ""
+        body = line[m.end() :] if m else line
+        if _TABLE_RULE.fullmatch(body):
+            pm = _QUOTE_PREFIX.match(lines[i - 1]) if i > 0 else None
+            prev_quote = pm.group(0).replace(" ", "").replace("\t", "") if pm else ""
+            prev = lines[i - 1][pm.end() :] if pm else (lines[i - 1] if i > 0 else "")
+            if "|" in prev and prev_quote == quote:
+                lines[i - 1] = _as_table_row(prev)
+            lines[i] = body
             in_table = True
-        elif in_table and line.strip() and "|" in line and not _BLOCK_START.match(line):
-            if not line.lstrip().startswith("|"):
-                lines[i] = "| " + line.lstrip()
+            table_quote = quote
+        elif in_table and quote == table_quote and body.strip() and "|" in body and not _BLOCK_START.match(body):
+            lines[i] = _as_table_row(body)
         else:
             in_table = False
     return "\n".join(lines)
