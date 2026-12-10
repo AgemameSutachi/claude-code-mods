@@ -967,7 +967,10 @@ def test_render_excludes_fold_from_body_chars(tmp_path, capsys):
     assert "図も表もありません（折りたたみの中を含めて 3,308 字）" in out
     # 目安を超える分のほとんどを折りたたみに入れたときは、開かずに読める本文で足りるか参考として確かめさせる
     # （細部を折りたたみへ移す直し方でも出るので、要直しにはしない）
-    assert "全体 3,308 字のうち 3,300 字が折りたたみの中です" in out.split("【参考】")[1]
+    note = out.split("【参考】")[1]
+    assert "全体 3,308 字のうち 3,300 字が折りたたみの中で、外は 8 字です" in note
+    # 確かめさせるだけでなく、直し方も添える
+    assert "足りなければ外へ移してください" in note
 
 
 def test_render_no_fold_warning_when_most_is_outside(tmp_path, capsys):
@@ -978,11 +981,49 @@ def test_render_no_fold_warning_when_most_is_outside(tmp_path, capsys):
     cr.main([str(f)])
     out = capsys.readouterr().out
     assert "本文は 2,003 字です" in out  # 要約の「詳しく」は本文に入る
-    assert "折りたたみの中です" not in out
-    # 目安以内に収まる小さな資料なら、中が多くても言わない
-    f.write_text("本文です。\n\n<details>\n\n" + "畳んだ文です。" * 20 + "\n\n</details>\n", encoding="utf-8")
+    assert "字が折りたたみの中で" not in out
+
+
+def _fold_doc(outside: int, inside: int) -> str:
+    """外に outside 字、閉じた折りたたみの中に inside 字ある資料（要約は無し）。"""
+    return "あ" * outside + "。\n\n<details>\n\n" + "い" * inside + "。\n\n</details>\n"
+
+
+@pytest.mark.parametrize(
+    ("outside", "inside", "warned"),
+    [
+        (99, 1999, True),  # 目安の内でも、外が短く中に極端に寄ったら知らせる（外100字・中2,000字）
+        (299, 899, True),  # ちょうど3倍
+        (499, 999, False),  # 中が外より多くても、3倍に満たず全体が目安の内なら言わない
+        (999, 499, False),  # 中が外より少ない
+        (999, 2000, True),  # 3倍に満たないが、全体（3,001字）が目安を超える
+        (999, 1999, False),  # 全体がちょうど目安（3,000字）で、3倍に満たない
+    ],
+)
+def test_render_fold_skew_within_limit(tmp_path, capsys, outside, inside, warned):
+    f = tmp_path / "a.md"
+    f.write_text(_fold_doc(outside, inside), encoding="utf-8")
     cr.main([str(f)])
-    assert "折りたたみの中です" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert ("字が折りたたみの中で" in out) is warned
+    if warned:
+        assert f"外は {outside + 1:,} 字です" in out.split("【参考】")[1]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "<details><summary>詳しい経緯</summary>\n中の段落です。\n</details>\n",
+        "<details><summary>詳しい経緯</summary>中の段落です。</details>\n",
+        "<details>\n<summary>詳しい経緯</summary>\n<p>中の段落です。</p>\n</details>\n",
+    ],
+)
+def test_markdown_summary_is_not_joined_to_next_paragraph(raw):
+    # 空き行の無い HTML の塊でも、要約と中身は別の段落（HTML のファイルを数えるときと同じ）
+    paras = [t for k, t in cr.classify_blocks(md("前の段落。\n\n" + raw + "\n後の段落。\n").prose) if k == "para"]
+    assert paras == ["前の段落。", "詳しい経緯", "中の段落です。", "後の段落。"]
+    html_paras = [t for k, t in cr.classify_blocks(cr._extract_html(raw).prose) if k == "para"]
+    assert html_paras == ["詳しい経緯", "中の段落です。"]
 
 
 @pytest.mark.parametrize(

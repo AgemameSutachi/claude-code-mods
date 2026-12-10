@@ -9,7 +9,7 @@
     - 段落の長さ・題の後の冒頭の字数・図と表の数・注意書きの数・同じ文末の続き
     - 「**ラベル**: 説明」の形の箇条書き・使わない言い回し（本記事では・ことが重要 など）
     - 閉じていないコードの囲み（開きの行番号を出す）
-    - 閉じた折りたたみ（<details>）の中の字数。本文の字数の目安からは除き、中が外より多いときは知らせる
+    - 閉じた折りたたみ（<details>）の中の字数。本文の字数の目安からは除き、中が外より多く、全体が目安を超えるか中が外の3倍以上のときは知らせる
     段落・冒頭・図表・注意書きの上限は、作者のブログ（blog.sutachi.jp）でよく読まれる記事30本を測って決めた値に合わせた。
 
 使い方:
@@ -198,6 +198,8 @@ LIST_MARK = re.compile(r"^(?:[-*+>•]\s+|#{1,6}\s+|\d+[.)]\s+|\|)\s*")
 # （2026-10-21 の測定）。
 # 30本と差が出たのは段落の長さ・図の数・最初の1画面の字数・注意書きの量で、本文の字数と1文の長さは差が無かった。
 PARAGRAPH_MAX_CHARS = 160  # 1段落の上限（30本は段落の平均 88.9字・自分の記事は 145.3字）
+# 全体が字数の目安の内でも、折りたたみの中が外のこの倍数以上なら知らせる（外が短く、中に寄りすぎた資料）
+FOLD_SKEW_RATIO = 3
 PARAGRAPH_MEAN_MAX = 110  # 段落の平均（30本の第3四分位 112.6字）
 LEAD_MAX_CHARS = 300  # 題の後、最初の見出しより前の文（30本の最初の1画面の本文 中央値 311字）
 FIG_TABLE_PER_1000_MIN = 0.7  # 図と表の数の千字あたり（30本 中央値 0.73）
@@ -673,7 +675,9 @@ def _html_block_to_lines(block: str) -> str:
         if not ln or re.fullmatch(r"#+|-|\|", ln):
             continue
         lines.append(BOX_ITEM + " " + ln[2:] if ln.startswith("- ") else ln)
-    return "\n\n" + "\n".join(lines) + "\n\n"
+    # 行の間は空き行にする。改行1つだと、要約（<summary>）と中身のように別の塊の行が1つの段落につながる
+    # （HTML のファイルを数えるときと同じく、塊の境目ごとに別の行として数える）
+    return "\n\n" + "\n\n".join(lines) + "\n\n"
 
 
 # Markdown の中に書いた img・svg の開きタグ
@@ -1131,13 +1135,16 @@ def render(path: Path, rep: Report, max_chars: int, max_sentence: int) -> str:
             "読み手が判断に使わない経緯や細部を、折りたたみか別のページへ移してください。"
         )
     else:
-        note.append(f"本文は {rep.chars - rep.folded_chars:,} 字です（目安 {max_chars:,} 字以内{folded_note}）。")
-        # 全部を折りたたみに入れると字数の目安を逃れられるので、目安を超える分の大半が中にあるときは確かめさせる。
+        outside = rep.chars - rep.folded_chars
+        note.append(f"本文は {outside:,} 字です（目安 {max_chars:,} 字以内{folded_note}）。")
+        # 全部を折りたたみに入れると字数の目安を逃れられ、開かずに読める所に要ることが残らないことがある。
+        # 中が外より多く、全体が目安を超えるか、中が外の FOLD_SKEW_RATIO 倍以上に偏るときに知らせる。
         # 細部を折りたたみへ移す直し方でも中が多くなりうるので、要直しではなく参考にする
-        if rep.chars > max_chars and rep.folded_chars > rep.chars - rep.folded_chars:
+        if rep.folded_chars > outside and (rep.chars > max_chars or rep.folded_chars >= FOLD_SKEW_RATIO * outside):
             note.append(
-                f"全体 {rep.chars:,} 字のうち {rep.folded_chars:,} 字が折りたたみの中です。"
-                "開かずに読める本文だけで、目的・結論・判断に要ることが分かるか確かめてください。"
+                f"全体 {rep.chars:,} 字のうち {rep.folded_chars:,} 字が折りたたみの中で、外は {outside:,} 字です。"
+                "開かずに読める外だけで目的・結論・判断に要ることが分かるか確かめ、"
+                "足りなければ外へ移してください（中には経緯や細部だけを残します）。"
             )
 
     if rep.long_sentences:
