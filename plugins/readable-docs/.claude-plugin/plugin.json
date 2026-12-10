@@ -1,6 +1,6 @@
 {
   "name": "readable-docs",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "人が読む資料（報告書・説明ページ・README・Web ページ）を読みやすく書くためのスキル。書き方の決まり・読みやすさを数えるスクリプト・評価役に渡す38項目のチェックリスト",
   "author": { "name": "AgemameSutachi" },
   "license": "MIT"

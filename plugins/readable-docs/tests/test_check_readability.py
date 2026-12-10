@@ -893,3 +893,88 @@ def test_errors_return_1_and_continue(tmp_path, capsys, make, message):
     captured = capsys.readouterr()
     assert message in captured.err
     assert "ok.txt" in captured.out  # 残りのファイルも処理する
+
+
+# --- 折りたたみ（本文の字数の目安から除く） -----------------------------------
+
+FOLD_BODY = "畳んだ中で道具を使う。" * 300  # 3,300字
+
+
+def test_markdown_fold_is_excluded_from_body_chars_but_words_are_counted():
+    raw = f"# 題\n\n本文です。\n\n<details>\n<summary>詳しく見る</summary>\n\n{FOLD_BODY}\n\n</details>\n"
+    rep = cr.analyze(md(raw), 80)
+    assert rep.folded_chars == len(FOLD_BODY)
+    assert rep.chars - rep.folded_chars == len("題本文です。詳しく見る")
+    assert coined(md(raw).prose)["道具"] == 300  # 言い換え語は折りたたみの中でも数える
+
+
+def test_markdown_fold_without_blank_lines():
+    raw = f"本文です。\n\n<details><summary>詳しく</summary>{FOLD_BODY}</details>\n"
+    rep = cr.analyze(md(raw), 80)
+    assert rep.folded_chars == len(FOLD_BODY)
+
+
+def test_html_fold_is_excluded_and_open_fold_is_not():
+    closed = f"<h1>題</h1><p>本文。</p><details><summary>詳しく</summary><p>{FOLD_BODY}</p></details>"
+    rep = cr.analyze(html(closed), 80)
+    assert rep.folded_chars == len(FOLD_BODY)
+    opened = closed.replace("<details>", "<details open>")
+    assert cr.analyze(html(opened), 80).folded_chars == 0
+    assert cr.analyze(md(opened), 80).folded_chars == 0
+
+
+def test_nested_and_unclosed_folds():
+    nested = f"<details><summary>外</summary>\n\n{FOLD_BODY}\n\n<details><summary>内</summary>\n\nいいい。\n\n</details>\n\n</details>\n"
+    assert cr.analyze(md(nested), 80).folded_chars == len(FOLD_BODY) + 4
+    unclosed = f"本文。\n\n<details>\n\n{FOLD_BODY}\n"
+    assert cr.analyze(md(unclosed), 80).folded_chars == len(FOLD_BODY)
+
+
+def test_details_in_code_is_not_a_fold():
+    raw = f"本文。`<details>` と書く。\n\n```\n<details>\n```\n\n{FOLD_BODY}\n"
+    assert cr.analyze(md(raw), 80).folded_chars == 0
+
+
+def test_render_excludes_fold_from_body_chars(tmp_path, capsys):
+    f = tmp_path / "a.md"
+    f.write_text(f"本文です。\n\n<details>\n<summary>詳しく</summary>\n\n{FOLD_BODY}\n\n</details>\n", encoding="utf-8")
+    assert cr.main([str(f)]) == 0
+    out = capsys.readouterr().out
+    assert "本文が" not in out  # 本文の字数の目安を超えたとは言わない
+    assert "本文は 8 字です（目安 3,000 字以内・折りたたみの中の 3,300 字は除いた）" in out
+    assert "図も表もありません（折りたたみの中を含めて 3,308 字）" in out
+
+
+@pytest.mark.parametrize(
+    "attrs, folded",
+    [
+        (' class="is-open"', True),
+        (' title="open me"', True),
+        (" open", False),
+        (' OPEN class="x"', False),
+        (' class="x" open=""', False),
+    ],
+)
+def test_markdown_open_attribute_is_read_by_name(attrs, folded):
+    raw = f"本文。\n\n<details{attrs}>\n\n畳んだ中の文です。\n\n</details>\n"
+    assert cr.analyze(md(raw), 80).folded_chars == (9 if folded else 0)
+
+
+def test_custom_element_with_details_prefix_is_not_a_fold():
+    raw = "本文。\n\n<details-foo>\n\n畳んだ中の文です。\n\n</details-foo>\n"
+    assert cr.analyze(md(raw), 80).folded_chars == 0
+
+
+def test_html_missing_summary_close_does_not_hide_later_folds():
+    raw = "<details><summary>要約<p>x</p></details>" "<details><summary>s</summary><p>畳んだ中の文です。</p></details>"
+    assert cr.analyze(html(raw), 80).folded_chars == 9
+
+
+def test_html_fold_inside_summary_keeps_rest_of_summary_out():
+    raw = "<details><summary>要<details><summary>s</summary>x</details>約</summary><p>畳んだ中の文です。</p></details>"
+    assert cr.analyze(html(raw), 80).folded_chars == 9
+
+
+def test_deeply_nested_unclosed_details_does_not_crash():
+    raw = "<details>" * 600 + "畳んだ中の文です。"  # 直す前は 500 段で RecursionError になった
+    assert cr.analyze(md(raw), 80).folded_chars == 9
