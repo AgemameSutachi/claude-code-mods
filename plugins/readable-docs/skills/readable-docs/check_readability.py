@@ -461,8 +461,13 @@ def _extract_html(raw: str) -> Extracted:
 # --- Markdown / テキスト -----------------------------------------------------
 
 _FRONT_MATTER = re.compile(r"\A---\n(?:[A-Za-z_][\w-]*:.*\n|[ \t].*\n)+---\n")
-# 箇条書きの中で字下げしたコードの囲みも、コードとして外す
-_FENCE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[`~]*[ \t]*$")
+# コードの囲みの開きの行と閉じの行。字下げした囲み（箇条書きの中）と、引用（>）の中の囲みも見る
+_FENCE_OPEN = re.compile(r"^((?:[ \t]*>)*)[ \t]*(`{3,}|~{3,})")
+_FENCE_CLOSE = re.compile(r"^((?:[ \t]*>)*)[ \t]*(`{3,}|~{3,})[ \t]*$")
+# HTML のコメントの塊の始まり（行の頭の「<!--」）
+_COMMENT_START = re.compile(r"^[ \t]{0,3}(?:>[ \t]?)*<!--")
+# 図を描くコードの囲み（引用の中のものも含む）
+_DIAGRAM_FENCE = re.compile(r"[\s>]*(`{3,}|~{3,})\s*(mermaid|plantuml|dot|graphviz)")
 _HTML_COMMENT = re.compile(r"(?s)<!--.*?-->")
 _INLINE_CODE = re.compile(r"(`+)(.+?)\1")
 _LINK = re.compile(r"!?\[([^\]]*)\]\([^)\s]*(?:\s+\"[^\"]*\")?\)")
@@ -483,6 +488,59 @@ _MD_HTML_BLOCK = re.compile(
 )
 # HTML の箱の中の箇条書きの印。冒頭の字数には数えない（要約の箱は、図と同じ見た目の部品として扱う）
 BOX_ITEM = "•"
+
+
+def _take_fences(raw: str) -> tuple[str, list[str]]:
+    """コードの囲みを1行のコードの印に置き換え、（置き換えた本文, 囲みの中身の一覧）を返す。
+
+    行を上から1回だけ読む（閉じない囲みが多くても遅くならない）。CommonMark と同じく:
+    - 閉じの行は、開きと同じ字（` か ~）で同じ数以上・後ろに字が無く・引用の深さ（> の数）が開きと同じ行。
+      外側の囲みの中に書いた「> ```」は、深さが違うので中身として読む。
+    - 引用の中の囲みは、引用の深さが浅くなった所（引用の外に出た所）で終わる。
+    - 閉じない囲みは、文書の終わりまでコード。
+    """
+    lines = raw.split("\n")
+    out: list[str] = []
+    fences: list[str] = []
+    # 「-->」のある最後の行。これより後の「<!--」は閉じないので、コメントとして扱わない
+    last_close = max((n for n, ln in enumerate(lines) if "-->" in ln), default=-1)
+    i = 0
+    while i < len(lines):
+        # HTML のコメントの中は囲みを探さない（コメントの中の閉じない ``` で後ろが全部コードにならないように）。
+        # CommonMark と同じく、コメントの塊は行の頭（引用の印の後も含む）の「<!--」で始まるものだけ。
+        # 行の途中やインラインコードの中の「<!--」は塊を始めない
+        c = _COMMENT_START.match(lines[i])
+        k = c.end() - 4 if c else -1
+        if k != -1 and "-->" not in lines[i][k + 4 :] and i < last_close:
+            while i < len(lines):
+                out.append(lines[i])
+                i += 1
+                if "-->" in lines[i - 1][k + 4 :]:
+                    break
+                k = -4  # 2行目からは行の頭から「-->」を探す
+            continue
+        m = _FENCE_OPEN.match(lines[i])
+        # ` の囲みの開きの行の続き（言語名など）に ` があるものは、囲みではない
+        if not m or (m.group(2)[0] == "`" and "`" in lines[i][m.end() :]):
+            out.append(lines[i])
+            i += 1
+            continue
+        depth = m.group(1).count(">")
+        fence = m.group(2)
+        j = i + 1
+        while j < len(lines):
+            line_depth = len(re.match(r"(?:[ \t]*>)*", lines[j]).group(0).replace(" ", "").replace("\t", ""))
+            if depth and line_depth < depth:
+                break  # 引用の外に出たので、囲みはここで終わる（この行は囲みに入れない）
+            c = _FENCE_CLOSE.match(lines[j])
+            if c and c.group(1).count(">") == depth and c.group(2)[0] == fence[0] and len(c.group(2)) >= len(fence):
+                j += 1
+                break
+            j += 1
+        fences.append("\n".join(lines[i:j]))
+        out.append(CODE_MARK)
+        i = j
+    return "\n".join(out), fences
 
 
 def _html_block_to_lines(m: re.Match) -> str:
@@ -526,50 +584,55 @@ def _as_table_row(body: str) -> str:
     return body if body.startswith("|") else "| " + body
 
 
-def _mark_table_rows(raw: str) -> str:
-    """表の行を、先頭に「|」の付いた引用の印の無い形にそろえる。
+def _mark_table_rows(raw: str) -> tuple[str, int]:
+    """表の行を、先頭に「|」の付いた引用の印の無い形にそろえ、表の数と一緒に返す。
 
     GFM の表は行の頭と末尾の「|」を省ける。そのままだと表の行が段落として数えられるため、
     区切り線の上の行（見出しの行）と、区切り線に続き「|」を含む行に「|」を補う。
     引用（>）の中の表も、引用の印を外して表として数える（外さないと箇条書きに数えられる）。
     空き行か、箇条書き・見出し・引用の行が来たら表は終わる。引用の中かどうかが変わったときも終わる
     （引用の中の表の後の引用の外の行・引用の外の表の後の引用の行は、表の行ではない）。
+    表に数えるのは、すぐ上に「|」を含む表の1行目（見出しの行）がある区切り線だけ（GFM と同じ）。
+    表の中に来た区切り線の形の行は、新しい表ではなく表の行として扱う。
     """
     lines = raw.split("\n")
     in_table = False
     table_quote = ""
+    tables = 0
     for i, line in enumerate(lines):
         m = _QUOTE_PREFIX.match(line)
         quote = m.group(0).replace(" ", "").replace("\t", "") if m else ""
         body = line[m.end() :] if m else line
-        if _TABLE_RULE.fullmatch(body):
+        if in_table and quote == table_quote and body.strip() and "|" in body and not _BLOCK_START.match(body):
+            lines[i] = _as_table_row(body)
+        elif _TABLE_RULE.fullmatch(body):
             pm = _QUOTE_PREFIX.match(lines[i - 1]) if i > 0 else None
             prev_quote = pm.group(0).replace(" ", "").replace("\t", "") if pm else ""
             prev = lines[i - 1][pm.end() :] if pm else (lines[i - 1] if i > 0 else "")
             if "|" in prev and prev_quote == quote:
                 lines[i - 1] = _as_table_row(prev)
-            lines[i] = body
-            in_table = True
-            table_quote = quote
-        elif in_table and quote == table_quote and body.strip() and "|" in body and not _BLOCK_START.match(body):
-            lines[i] = _as_table_row(body)
+                lines[i] = body
+                in_table = True
+                table_quote = quote
+                tables += 1
+            else:
+                # 表の1行目の無い区切り線は表ではない（後で区切り線の形の行としてまとめて外す）
+                in_table = False
         else:
             in_table = False
-    return "\n".join(lines)
+    return "\n".join(lines), tables
 
 
 def _extract_markdown(raw: str) -> Extracted:
     raw = raw.replace("\r\n", "\n")
     raw = _FRONT_MATTER.sub("", raw, count=1)
-    fences = [m.group(0) for m in _FENCE.finditer(raw)]
-    raw = _FENCE.sub(CODE_MARK, raw)
+    raw, fences = _take_fences(raw)
     raw = _HTML_COMMENT.sub("", raw)
     # 図: 画像・埋め込みの img/svg・図を描くコードの囲み（mermaid など）。コードの中の画像は数えない
     no_code = _INLINE_CODE.sub("", raw)
     figures = len(_IMAGE.findall(no_code)) + sum(_count_html_figures(t) for t in _HTML_FIGURE_TAG.findall(no_code))
-    figures += sum(1 for f in fences if re.match(r"\s*(`{3,}|~{3,})\s*(mermaid|plantuml|dot|graphviz)", f))
-    raw = _mark_table_rows(raw)
-    tables = len(_TABLE_RULE.findall(raw))
+    figures += sum(1 for f in fences if _DIAGRAM_FENCE.match(f))
+    raw, tables = _mark_table_rows(raw)
     label_bullets = len(_LABEL_BULLET_MD.findall(raw))
     for m in _MD_HTML_BLOCK.finditer(raw):
         tables += len(re.findall(r"(?i)<table\b", m.group(0)))

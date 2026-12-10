@@ -385,6 +385,111 @@ def test_many_unclosed_img_tags_are_fast():
     assert time.perf_counter() - t < 2
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "> 例です。\n>\n> ```\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n> ```\n",
+        ">> ~~~md\n>> a | b\n>> --- | ---\n>> ~~~\n",
+    ],
+)
+def test_table_in_code_fence_inside_quote_is_not_table(raw):
+    ex = md(raw)
+    assert ex.tables == 0
+    assert "table" not in [k for k, _ in cr.classify_blocks(ex.prose)]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # 外側の囲みの中に書いた「> ```」は、外側の囲みを閉じない
+        "例です。\n\n```md\n> ```\n> | a | b |\n> |---|---|\n> ```\n```\n",
+        "```md\n> ```\n> コードの中の行です。\n> ```\n```\n",
+    ],
+)
+def test_quoted_fence_inside_outer_fence_is_code(raw):
+    ex = md(raw)
+    assert ex.tables == 0
+    assert [k for k, _ in cr.classify_blocks(ex.prose)] in (["para", "code"], ["code"])
+
+
+def test_code_fence_inside_quote_ends_when_quote_ends():
+    # 引用の中の囲みの後の引用の外の行は、本文の段落
+    ex = md("> ```\n> x\n> ```\n続きの行です。\n")
+    assert cr.classify_blocks(ex.prose) == [("code", ""), ("para", "続きの行です。")]
+    # 閉じないまま引用の外に出ても、そこで囲みは終わる
+    ex = md("> ```\n> コード\n\n本文です。\n\n```\nコードの中です。\n```\n")
+    assert cr.classify_blocks(ex.prose) == [("code", ""), ("para", "本文です。"), ("code", "")]
+
+
+def test_unclosed_fence_inside_html_comment_is_ignored():
+    ex = md("前です。\n<!--\n```\n-->\n\n## 見出し\n\n本文です。\n")
+    assert cr.classify_blocks(ex.prose) == [("para", "前です。"), ("heading", "見出し"), ("para", "本文です。")]
+
+
+def test_unclosed_comment_start_does_not_hide_fences():
+    # 閉じない「<!--」の後の囲みも、コードとして外す
+    ex = md("`<!--` の書き方です。\n\n```\n| a | b |\n|---|---|\n```\n")
+    assert ex.tables == 0
+    assert [k for k, _ in cr.classify_blocks(ex.prose)] == ["para", "code"]
+
+
+@pytest.mark.parametrize(
+    "raw, kinds, figures",
+    [
+        (
+            "コメントは `<!--` で始めます。\n\n```html\n<!-- メモ -->\n<p>x</p>\n```\n\n## 見出し\n\n本文です。\n",
+            ["para", "code", "heading", "para"],
+            0,
+        ),
+        (
+            "コメントは `<!--` で始めます。\n\n```mermaid\ngraph TD\nA --> B\nB --> C\n```\n\n## 見出し\n\n本文です。\n",
+            ["para", "code", "heading", "para"],
+            1,
+        ),
+    ],
+)
+def test_comment_start_in_inline_code_does_not_hide_fences(raw, kinds, figures):
+    # インラインコードの中の「<!--」はコメントの塊を始めない
+    ex = md(raw)
+    assert [k for k, _ in cr.classify_blocks(ex.prose)] == kinds
+    assert ex.figures == figures
+
+
+def test_fence_closes_only_at_same_quote_depth():
+    ex = md("```\nコード1\n> ```\n残りです。\n")
+    assert [k for k, _ in cr.classify_blocks(ex.prose)] == ["code"]
+
+
+@pytest.mark.parametrize("raw", ["> ```x\n" * 5000, (">" * 50 + " ```x\n") * 2000, "```x\n" * 5000])
+def test_many_unclosed_fences_are_fast(raw):
+    import time
+
+    t = time.perf_counter()
+    md(raw)
+    assert time.perf_counter() - t < 2
+
+
+def test_diagram_fence_inside_quote_is_figure():
+    assert md("> ```mermaid\n> graph TD; A-->B\n> ```\n").figures == 1
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "前の段落です。\n\n|---|---|\n| 1 | 2 |\n",
+        "> 引用です。\n>\n> --- | ---\n",
+        "本文です。\n\n:---:|---\n",
+    ],
+)
+def test_rule_without_header_is_not_table(raw):
+    assert md(raw).tables == 0
+
+
+def test_rule_shaped_row_inside_table_is_not_new_table():
+    ex = md("| a | b |\n|---|---|\n|---|---|\n| 1 | 2 |\n")
+    assert ex.tables == 1
+
+
 def test_hr_inside_quote_is_not_table():
     ex = md("> 引用です。\n> ---\n")
     assert ex.tables == 0
