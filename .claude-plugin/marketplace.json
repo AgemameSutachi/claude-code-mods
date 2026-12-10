@@ -1,7 +1,7 @@
 {
   "name": "sutachi-mods",
   "owner": { "name": "AgemameSutachi" },
-  "description": "Claude Desktop（Windows）の Code タブで使う mod: ファイル一覧（file-browser）とセッションごとのメモ（session-memo）",
+  "description": "Claude Code の mod とスキルの置き場: ファイル一覧（file-browser）・セッションごとのメモ（session-memo）・読める資料の書き方（readable-docs）",
   "plugins": [
     {
       "name": "file-browser",
@@ -12,6 +12,11 @@
       "name": "session-memo",
       "source": "./plugins/session-memo",
       "description": "セッションごとのメモをメモ帳で書き、先頭の1行を入力欄の上に出す"
+    },
+    {
+      "name": "readable-docs",
+      "source": "./plugins/readable-docs",
+      "description": "人が読む資料を読みやすく書くためのスキル。書き方の決まり・読みやすさを数えるスクリプト・評価役のチェックリスト"
     }
   ]
 }

@@ -1,0 +1,533 @@
+"""check_readability.py のテスト。"""
+
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "skills" / "readable-docs"))
+
+import check_readability as cr  # noqa: E402
+
+
+def coined(text: str) -> dict:
+    """言い換え語の数え結果（語ごとの件数）だけを返す。"""
+    return {k: len(v[1]) for k, v in cr.analyze(text, 80).coined.items()}
+
+
+def md(raw: str) -> cr.Extracted:
+    return cr.extract_text(raw, ".md")
+
+
+def html(raw: str) -> cr.Extracted:
+    return cr.extract_text(raw, ".html")
+
+
+# --- 言い換え語 ---------------------------------------------------------------
+
+
+def test_coined_words_are_found():
+    text = (
+        "台本を走らせて試験を回した。控えを取った。頁の札を直した。評価役を起こした。"
+        "上の帯に出す。窓を閉じた。道具を足した。コマンドを打つ。サブエージェントを2つ起こす。"
+    )
+    got = coined(text)
+    for label in ["台本", "試験", "控え", "頁", "札", "帯", "窓", "道具", "打つ（コマンド）"]:
+        assert got.get(label) == 1, label
+    assert got["起こす（プログラム）"] == 2
+
+
+def test_noun_hikae_forms_are_counted():
+    text = "控え（コピー）を取る。自分の控えではない。控えだけ読む。控えから戻す。控えが無い。控えなしで進む。"
+    assert coined(text) == {"控え": 6}
+    assert coined("控え目に書く。控えないでください。") == {}
+
+
+def test_dunder_name_is_kept():
+    rep = cr.analyze(md("`__init__.py` を読む。__強調__ の文。"), 80)
+    assert rep.insider["ファイル名"] == ["__init__.py"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "試験的に入れる。",
+        "試験運用を始める。",
+        "リトマス試験紙。",
+        "農業試験場。",
+        "試験問題を解く。",
+        "帯グラフで示す。",
+        "契約書の写しを出す。",
+        "控えます。",
+        "控えない。",
+        "控えろ。",
+        "控え室で待つ。",
+    ],
+)
+def test_more_normal_words_are_not_flagged(text):
+    assert coined(text) == {}
+
+
+def test_sha_aes_are_not_ids():
+    rep = cr.analyze("SHA-256 と AES-128 で守る。", 80)
+    assert "作業の ID（T-番号など）" not in rep.insider
+
+
+def test_indented_fence_in_list_is_code():
+    text = md("1. 実行します。\n   ```\n   台本 試験 check_readability.py\n   ```\n   続きの文です。\n").prose
+    assert "台本" not in text and "試験" not in text
+
+
+def test_markdown_comment_and_bold_marks():
+    text = md("<!-- 台本 -->本文の**太字**です。").prose
+    assert "台本" not in text and "**" not in text
+    assert "本文の太字です。" in text
+
+
+def test_txt_lines_are_not_joined():
+    raw = "\n".join(f"項目{i}の説明を書いた行" for i in range(10))
+    rep = cr.analyze(cr.extract_text(raw, ".txt"), 80)
+    assert rep.long_sentences == []
+
+
+def test_quoted_word_itself_is_not_counted():
+    # 語だけを鉤括弧で囲んで話題にした所は数えない。文の中で使った所は数える
+    assert coined("多い順に「道具」12、「控え」8です。") == {}
+    assert coined("「台本を走らせた」と書いた。") == {"台本": 1}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "窓口へ送った。",
+        "時間帯を選ぶ。",
+        "入学試験の日。",
+        "控えめに書く。",
+        "名札を付けた。",
+        "札幌へ行く。",
+        "入札と落札。",
+        "千円札を出す。",
+        "表札と値札。",
+        "切り札を出す。",
+        "世帯の数。",
+        "所帯を持つ。",
+        "熱帯と温帯。",
+        "連帯して進める。",
+        "付帯情報を見る。",
+        "緩衝帯の重み。",
+        "赤みを帯びる。",
+        "帯広に住む。",
+        "携帯で見る。",
+        "発言を差し控える。",
+        "本番を控えている。",
+        "臨床試験の結果。",
+        "司法試験に通る。",
+        "試験管を洗う。",
+        "同窓会に出る。",
+        "車窓から見る。",
+        "窓辺の花。",
+        "大道具を運ぶ。",
+        "住民票の写しを出す。",
+        "書き写した。",
+        "命令を打ち消す。",
+        "確かめた。",
+        "印刷した。",
+    ],
+)
+def test_normal_words_are_not_flagged(text):
+    assert coined(text) == {}
+
+
+def test_coined_hits_show_context():
+    rep = cr.analyze("前の文です。Veyra の窓を閉じた。", 80)
+    plain, hits = rep.coined["窓"]
+    assert plain == "ウィンドウ"
+    assert "Veyra の窓を閉じた" in hits[0]
+
+
+# --- 内輪の言葉 ---------------------------------------------------------------
+
+
+def test_insider_words_next_to_japanese():
+    rep = cr.analyze("T-132です。NOW.mdを読み、run_tl を走らせた。id は a1b2c3d4e5 だった。", 80)
+    assert rep.insider["作業の ID（T-番号など）"] == ["T-132"]
+    assert rep.insider["ファイル名"] == ["NOW.md"]
+    assert rep.insider["snake_case の名前"] == ["run_tl"]
+    assert rep.insider["長い16進（ID・ハッシュ）"] == ["a1b2c3d4e5"]
+
+
+def test_insider_false_positives():
+    rep = cr.analyze("ISO-9001 と JIS-1234 に沿う。Node.js で動く。2026年12月9日、20261209 の記録。", 80)
+    assert rep.insider == {}
+
+
+def test_insider_words_inside_inline_code_are_counted():
+    rep = cr.analyze(md("設定は `config.ini` と `run_tl` にある。"), 80)
+    assert rep.insider["ファイル名"] == ["config.ini"]
+    assert rep.insider["snake_case の名前"] == ["run_tl"]
+
+
+# --- 文と括弧 -----------------------------------------------------------------
+
+
+def test_long_sentence_and_nested_brackets():
+    rep = cr.analyze("あ" * 81 + "。短い文です。（外（中）外）の文。", 80)
+    assert len(rep.long_sentences) == 1
+    assert len(rep.nested_brackets) == 1
+
+
+def test_wrapped_paragraph_is_one_sentence():
+    # 段落の中で折り返した1文は、つないで1文として数える
+    rep = cr.analyze(md("あ" * 61 + "\n" + "い" * 61 + "。\n"), 80)
+    assert len(rep.long_sentences) == 1
+
+
+def test_heading_and_list_items_stay_separate():
+    rep = cr.analyze(md("# " + "見" * 50 + "\n" + "本" * 50 + "。\n- " + "一" * 50 + "\n- " + "二" * 50 + "\n"), 80)
+    assert rep.long_sentences == []
+
+
+def test_closing_quote_stays_with_sentence():
+    sents = cr.split_sentences("「行く。」と言った。次の文。")
+    assert sents == ["「行く。」と言った。", "次の文。"]
+
+
+def test_leading_numbers_are_kept():
+    assert cr.split_sentences("2026年12月に始めた。") == ["2026年12月に始めた。"]
+    assert cr.split_sentences("1. 一つ目の手順。") == ["一つ目の手順。"]
+
+
+# --- Markdown の取り出し -------------------------------------------------------
+
+
+def test_markdown_code_and_frontmatter_are_ignored():
+    raw = "---\nname: x\ndescription: 台本\n---\n本文です。\n```\n台本 試験\n```\n~~~\n控えを取る\n~~~\n`台本` も数えない。\n"
+    text = md(raw).prose
+    assert "台本" not in text and "控え" not in text
+    assert "本文です。" in text
+
+
+def test_markdown_starting_with_rule_is_not_frontmatter():
+    text = md("---\n\n本文の始まり。\n\n---\n").prose
+    assert "本文の始まり。" in text
+
+
+def test_markdown_link_keeps_text_and_following_sentence():
+    text = md("詳しくは[説明](https://example.com/a)を見てください。次の文で台本を読む。").prose
+    assert "詳しくは説明を見てください。" in text
+    assert "台本" in text
+    text2 = md("https://example.com/a_bを開いて台本を読む。").prose
+    assert "台本" in text2
+
+
+def test_markdown_table_rule_and_inline_html():
+    text = md("| a | b |\n| --- | --- |\n| 一<br>二 | 三 |\n").prose
+    assert "---" not in text
+    assert "<br>" not in text
+
+
+def test_bom_is_ignored(tmp_path, capsys):
+    f = tmp_path / "a.md"
+    f.write_text("---\nname: x\ndescription: 台本\n---\n本文です。\n", encoding="utf-8-sig")
+    assert cr.main([str(f)]) == 0
+    assert "台本" not in capsys.readouterr().out
+
+
+# --- HTML の取り出し -----------------------------------------------------------
+
+
+def test_html_tags_style_script_are_ignored():
+    raw = "<style>.a{color:red}</style><script>var x='台本'</script><p>本文の<b>文</b>です。</p><li>次</li>"
+    text = html(raw).prose
+    assert "台本" not in text and "color" not in text
+    assert "本文の文です。" in text
+
+
+def test_html_blocks_are_separated():
+    text = html("<ul><li>一つ目<li>二つ目</ul><dl><dt>用語<dd>説明</dl><p>a<p>b").prose
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    assert "- 一つ目" in lines and "- 二つ目" in lines and "用語" in lines and "説明" in lines
+
+
+# --- 段落・冒頭・図表・注意書き・文末（作者のブログの物差し） ---------------------------
+
+
+def test_long_paragraph_and_mean():
+    body = "# 題\n\n" + ("あ" * 50 + "。") * 4 + "\n\n" + "短い段落です。\n\n" + "もう一つです。\n"
+    rep = cr.analyze(md(body), 80)
+    assert len(rep.long_paragraphs) == 1
+    assert rep.paragraphs == 3
+
+
+def test_paragraph_mean_over_limit(tmp_path, capsys):
+    f = tmp_path / "a.md"
+    f.write_text("\n\n".join(("い" * 59 + "。") * 2 for _ in range(4)), encoding="utf-8")
+    cr.main([str(f)])
+    assert "段落の平均が 120 字" in capsys.readouterr().out
+
+
+def test_lead_chars_after_title():
+    body = "# 題\n\n" + "冒" * 200 + "。\n\n" + "頭" * 150 + "。\n\n## 次の節\n\n" + "本" * 500 + "。\n"
+    rep = cr.analyze(md(body), 80)
+    assert rep.lead_chars == 352
+
+
+def test_html_lead_and_figures_tables():
+    raw = "<h1>題</h1><p>" + "冒" * 100 + "</p><h2>節</h2><table><tr><td>a</td></tr></table><img src=x><svg></svg>"
+    rep = cr.analyze(html(raw), 80)
+    assert rep.lead_chars == 100
+    assert rep.tables == 1 and rep.figures == 2
+
+
+def test_markdown_figures_and_tables():
+    raw = "![図](a.png)\n\n```mermaid\ngraph TD\n```\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n"
+    ex = md(raw)
+    assert ex.figures == 2 and ex.tables == 1
+
+
+def test_no_visuals_in_long_doc(tmp_path, capsys):
+    f = tmp_path / "a.md"
+    f.write_text("\n\n".join("文です。" * 10 for _ in range(30)), encoding="utf-8")
+    cr.main([str(f)])
+    assert "図も表もありません" in capsys.readouterr().out
+
+
+def test_same_ending_run():
+    paras = ["一つ目をしました。二つ目をしました。三つ目をしました。四つ目をしました。五つ目をしました。"]
+    rep = cr.analyze(md(paras[0]), 80)
+    assert rep.same_ending_runs and rep.same_ending_runs[0][1] == 5
+    rep2 = cr.analyze(md("一つ目をしました。二つ目です。三つ目をしました。四つ目をしました。"), 80)
+    assert rep2.same_ending_runs == []
+
+
+def test_label_bullets_md_and_html():
+    assert md("- **速さ**: とても速い\n- **安全**：安全\n- ふつうの項目\n").label_bullets == 2
+    assert html("<ul><li><strong>速さ</strong>: 速い</li><li>ふつう</li></ul>").label_bullets == 1
+
+
+def test_banned_phrases_and_limiting():
+    rep = cr.analyze("本記事では、ことが重要です。ただし、なお、はずです。", 80)
+    assert [p for p, _ in rep.banned] == ["本記事では", "ことが重要"]
+    assert rep.limiting == 3
+
+
+# --- 評価で見つかった穴（2026-12-09） ---------------------------------------------
+
+
+def test_image_alt_text_is_not_a_paragraph():
+    rep = cr.analyze(md("# 題\n\n![" + "い" * 200 + "](a.png)\n\n本文です。\n"), 80)
+    assert rep.long_paragraphs == [] and rep.long_sentences == []
+    assert rep.figures == 1
+
+
+def test_lead_is_zero_when_section_follows_title():
+    rep = cr.analyze(md("# 題\n\n## 節\n\n" + ("う" * 179 + "。\n\n") * 3), 80)
+    assert rep.lead_chars == 0
+
+
+def test_lead_is_none_without_following_heading():
+    rep = cr.analyze(md("# 題\n\n" + "本文です。" * 100 + "\n"), 80)
+    assert rep.lead_chars is None
+
+
+@pytest.mark.parametrize("boundary, expected", [(300, False), (301, True)])
+def test_lead_boundary(tmp_path, capsys, boundary, expected):
+    f = tmp_path / "a.md"
+    f.write_text("# 題\n\n" + "冒" * (boundary - 1) + "。\n\n## 節\n\n本文。\n", encoding="utf-8")
+    cr.main([str(f)])
+    assert ("最初の見出しまでの文が" in capsys.readouterr().out) is expected
+
+
+@pytest.mark.parametrize("n, expected", [(160, 0), (161, 1)])
+def test_paragraph_boundary(n, expected):
+    rep = cr.analyze(md("あ" * (n - 1) + "。\n"), 200)
+    assert len(rep.long_paragraphs) == expected
+
+
+def test_horizontal_rule_is_not_a_table():
+    ex = md("A です。\n\n---\n\nB です。\n\n***\n")
+    assert ex.tables == 0
+    assert "---" not in ex.prose
+
+
+def test_images_in_code_are_not_figures():
+    raw = "```\n![図](a.png)\n<img src=x>\n```\n\n`![図](b.png)` を書く。\n\n<!-- ![図](c.png) -->\n"
+    assert md(raw).figures == 0
+
+
+def test_limiting_in_unverified_section_is_not_counted():
+    body = "# 題\n\n本文です。ただし注意。\n\n## 確かめていないこと\n\nただし推測。なお不明。はず。\n"
+    rep = cr.analyze(md(body), 80)
+    assert rep.limiting == 1
+
+
+def test_per_1000_denominator_excludes_tables():
+    table = "| " + "表" * 50 + " | " + "表" * 50 + " |\n| --- | --- |\n" + ("| " + "欄" * 50 + " | 値 |\n") * 10
+    rep = cr.analyze(md("# 題\n\n" + "本文です。" * 250 + "\n\n" + table), 80)
+    assert rep.chars_without_tables < rep.chars
+    assert "|" not in "".join(t for k, t in cr.classify_blocks(md(table).prose) if k == "table")
+
+
+def test_html_lead_after_h1_skips_nav():
+    raw = "<nav><ul><li>トップ</li></ul></nav><h1>題</h1><p>" + "冒" * 360 + "</p><h2>節</h2><p>本文</p>"
+    rep = cr.analyze(html(raw), 80)
+    assert rep.lead_chars == 360
+
+
+def test_html_title_tag_is_skipped():
+    assert "台本" not in html("<title>台本</title><h1>題</h1><p>本文</p>").prose
+
+
+def test_html_li_p_and_br_inside_paragraph():
+    ex = html("<ul><li><p>" + "あ" * 50 + "</p><p>続き</p></li></ul><p>" + "い" * 90 + "<br>" + "う" * 90 + "</p>")
+    blocks = cr.classify_blocks(ex.prose)
+    assert [k for k, _ in blocks] == ["list", "para"]
+    rep = cr.analyze(ex, 400)
+    assert len(rep.long_paragraphs) == 1
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("- **名前:** 説明\n", 1),
+        ("- **snake_case**: 説明\n", 1),
+        ("1. **名前**：説明\n", 1),
+        ("- 名前: **説明**\n", 0),
+    ],
+)
+def test_label_bullet_forms(raw, expected):
+    assert md(raw).label_bullets == expected
+
+
+def test_label_bullet_html_li_p():
+    assert html("<ul><li><p><strong>名前</strong>: 説明</p></li></ul>").label_bullets == 1
+
+
+def test_captions_are_not_paragraphs():
+    blocks = cr.classify_blocks(md("![図](a.png)\n\n*図1: " + "説" * 200 + "*\n\n本文です。\n").prose)
+    assert [k for k, _ in blocks] == ["caption", "para"]
+
+
+def test_same_ending_two_chars_like_blog():
+    # 作者のブログと同じく句点の前の2字で比べる。「必要です。不要です。」も同じ文末として拾う
+    assert cr.analyze(md("要です。不要です。大事です。必要です。同じです。"), 80).same_ending_runs[0][1] == 5
+    assert cr.analyze(md("読みます。書いた。あります。できます。使います。"), 80).same_ending_runs == []
+
+
+def test_markdown_html_summary_box():
+    raw = (
+        "# 題\n\n"
+        '<ul class="summary">\n<li>' + "要" * 150 + "</li>\n<li><strong>名前:</strong> 説明</li>\n</ul>\n\n"
+        "冒頭の文です。\n\n<table><tr><td>名前</td><td>値</td></tr></table>\n\n## 節\n\n本文です。\n"
+    )
+    ex = md(raw)
+    blocks = cr.classify_blocks(ex.prose)
+    kinds = [k for k, _ in blocks]
+    assert kinds.count("boxlist") == 2 and kinds.count("table") == 2
+    assert ex.tables == 1 and ex.label_bullets == 1
+    rep = cr.analyze(ex, 400)
+    assert rep.lead_chars == len("冒頭の文です。")  # 要約の箱は冒頭に数えない
+    assert rep.paragraphs == 2
+
+
+def test_html_cell_br_and_li_div_stay_in_item():
+    ex = html("<table><tr><td>一行目<br>二行目</td></tr></table><ul><li><div>項目</div><div>続き</div></li></ul>")
+    assert [k for k, _ in cr.classify_blocks(ex.prose)] == ["table", "list"]
+
+
+def test_setext_headings():
+    blocks = cr.classify_blocks(md("題名\n====\n\n冒頭です。\n\n節の名前\n---\n\n本文です。\n").prose)
+    assert [k for k, _ in blocks] == ["title", "para", "heading", "para"]
+
+
+def test_quote_blank_line_separates_paragraphs():
+    text = md("> 引用の一つ目\n>\n> 引用の二つ目\n").prose
+    assert ">" not in text.replace("> ", "")
+    assert len([k for k, _ in cr.classify_blocks(text) if k == "list"]) == 2
+
+
+def test_subheading_inside_unverified_section_keeps_skip():
+    body = "# 題\n\n## 確かめていないこと\n\n### 細目\n\nただし推測。なお不明。\n"
+    assert cr.analyze(md(body), 80).limiting == 0
+
+
+def test_details_with_markdown_inside_keeps_blocks():
+    raw = "<details>\n<summary>詳しく</summary>\n\n最初の段落です。\n\n二つ目の段落です。\n\n- 項目A\n- 項目B\n\n</details>\n"
+    kinds = [k for k, _ in cr.classify_blocks(md(raw).prose)]
+    assert kinds.count("para") >= 2 and kinds.count("list") == 2
+
+
+def test_rule_after_code_is_not_heading():
+    kinds = [k for k, _ in cr.classify_blocks(md("```\nx\n```\n---\n\n本文です。\n").prose)]
+    assert "heading" not in kinds
+
+
+def test_inline_html_tag_does_not_split_sentence():
+    rep = cr.analyze(md("文の中に <div>あ</div> がある。\n"), 80)
+    assert rep.paragraphs == 1
+
+
+def test_image_path_with_parens():
+    text = md("![代替](a(1).png) の後の文。\n").prose
+    assert ".png" not in text
+
+
+def test_inline_code_at_line_start_does_not_split_paragraph():
+    rep = cr.analyze(md("あ" * 100 + "\n`foo` を使い、" + "い" * 80 + "。\n"), 400)
+    assert rep.paragraphs == 1 and len(rep.long_paragraphs) == 1
+
+
+def test_html_pre_code_head_are_skipped():
+    raw = "<head><title>台本</title></head><body><pre>run_tl 台本</pre><p>本文の<code>台本</code>です。</p></body>"
+    ex = html(raw)
+    assert "台本" not in ex.prose
+    assert "run_tl" in ex.raw_text  # 内輪の言葉の数えには残す
+
+
+def test_html_source_newlines_join():
+    rep = cr.analyze(html("<p>" + "あ" * 61 + "\n" + "い" * 61 + "。</p>"), 80)
+    assert len(rep.long_sentences) == 1
+
+
+# --- 表示とエラー ---------------------------------------------------------------
+
+
+def test_render_sections(tmp_path, capsys):
+    f = tmp_path / "a.md"
+    f.write_text("あ。" * 2000 + "\n（外（中）外）。T-132 を見る。\n", encoding="utf-8")
+    assert cr.main([str(f), "--max-chars", "3000"]) == 0
+    out = capsys.readouterr().out
+    must, note = out.split("【参考】")
+    assert "字あります" in must
+    assert "括弧の中に括弧" in must
+    assert "T-132" in note
+
+
+def test_empty_body_is_reported(tmp_path, capsys):
+    f = tmp_path / "a.html"
+    f.write_text("<div id='app'></div><script>render()</script>", encoding="utf-8")
+    assert cr.main([str(f)]) == 0
+    assert "本文が見つかりません" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "make, message",
+    [
+        (lambda p: p / "nothing.md", "ファイルが見つかりません"),
+        (lambda p: p, "フォルダです"),
+        (lambda p: (p / "a.docx").write_bytes(b"x") and p / "a.docx" or p / "a.docx", "この形式は読めません"),
+        (
+            lambda p: (p / "a.md").write_bytes("台本".encode("cp932")) and p / "a.md" or p / "a.md",
+            "UTF-8 として読めません",
+        ),
+    ],
+)
+def test_errors_return_1_and_continue(tmp_path, capsys, make, message):
+    bad = make(tmp_path)
+    good = tmp_path / "ok.txt"
+    good.write_text("本文です。", encoding="utf-8")
+    assert cr.main([str(bad), str(good)]) == 1
+    captured = capsys.readouterr()
+    assert message in captured.err
+    assert "ok.txt" in captured.out  # 残りのファイルも処理する
