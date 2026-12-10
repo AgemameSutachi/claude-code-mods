@@ -8,6 +8,8 @@
     - 内輪の言葉（作業の ID・ファイル名・snake_case の名前・長い16進）
     - 段落の長さ・題の後の冒頭の字数・図と表の数・注意書きの数・同じ文末の続き
     - 「**ラベル**: 説明」の形の箇条書き・使わない言い回し（本記事では・ことが重要 など）
+    - 閉じていないコードの囲み（開きの行番号を出す）
+    - 閉じた折りたたみ（<details>）の中の字数。本文の字数の目安からは除き、中が外より多いときは知らせる
     段落・冒頭・図表・注意書きの上限は、作者のブログ（blog.sutachi.jp）でよく読まれる記事30本を測って決めた値に合わせた。
 
 使い方:
@@ -20,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import html
 import re
 import sys
@@ -391,6 +394,8 @@ class _TextParser(HTMLParser):
         self.tables = 0
         # 開いている <details> ごとに、閉じた折りたたみ（open が無い）か。中の字を本文の字数の目安から除くため
         self.details_stack: list[bool] = []
+        # details_stack のうち閉じた折りたたみの数（入れ子が深くても毎回数え直さないため）
+        self.folded_depth = 0
         # <details> を開いた時点の summary_depth。閉じたときにそこへ戻す
         self.summary_depth_stack: list[int] = []
         self.summary_depth = 0
@@ -409,7 +414,9 @@ class _TextParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         if tag == "details":
-            self.details_stack.append("open" not in dict(attrs))
+            folded = "open" not in dict(attrs)
+            self.details_stack.append(folded)
+            self.folded_depth += folded
             self.summary_depth_stack.append(self.summary_depth)
         elif tag == "summary":
             self.summary_depth += 1
@@ -443,7 +450,7 @@ class _TextParser(HTMLParser):
 
     def handle_endtag(self, tag):
         if tag == "details" and self.details_stack:
-            self.details_stack.pop()
+            self.folded_depth -= self.details_stack.pop()
             # </summary> を書き忘れても、折りたたみの終わりで、その中で開いた要約は終わる
             self.summary_depth = self.summary_depth_stack.pop()
         elif tag == "summary":
@@ -465,7 +472,7 @@ class _TextParser(HTMLParser):
         self.raw.append(text)
         if self.skip_depth == 0:
             self.prose.append(text)
-            if any(self.details_stack) and not self.summary_depth:
+            if self.folded_depth and not self.summary_depth:
                 self.folded_chars += _visible_len(text)
 
 
@@ -513,10 +520,15 @@ _IMAGE = re.compile(r"!\[[^\]]*\]\((?:[^()\n]|\([^()\n]*\))*\)")
 _HTML_BLOCK = re.compile(r"(?im)^[ \t]*</?(?:p|div|ul|ol|li|h[1-6]|table|tr|section|details|summary|figure)\b[^>]*>")
 # Markdown の中に書いた HTML の塊（要約の箱・表など）。HTML の解析器に通して、箇条書きと表の欄を見分ける。
 # CommonMark では HTML の塊は空き行で終わり、空き行の後は Markdown として読まれる。そのため、中に空き行が
-# 無い塊だけを解析器に通す（空き行を含む <details> などは、タグだけ外して中身を Markdown として読む）
-_MD_HTML_BLOCK = re.compile(
-    r"(?ims)^[ \t]*<(ul|ol|table|dl|div|details|figure|section)\b(?:(?!\n[ \t]*\n).)*?</\1>[ \t]*$"
-)
+# 無い塊だけを解析器に通す（空き行を含む <details> などは、タグだけ外して中身を Markdown として読む）。
+# 塊は「行頭の開きタグから、空き行より前にある最初の同じ名前の閉じタグ（行末にあるもの）まで」。
+# 1つの正規表現で探すと、閉じない開きタグが空き行無しに何千も並んだとき、開きごとに段落の終わりまで
+# 探し直して遅くなるので、開き・閉じ・空き行の位置を先に集めて二分探索で組み合わせる（_md_html_blocks）
+_MD_HTML_TAGS = "ul|ol|table|dl|div|details|figure|section"
+_MD_HTML_OPEN = re.compile(rf"(?im)^[ \t]*<({_MD_HTML_TAGS})\b")
+_MD_HTML_CLOSE = re.compile(rf"(?im)</({_MD_HTML_TAGS})>[ \t]*$")
+# 空き行の始まりの改行。重なる空き行（改行が3つ続くなど）も1つずつ拾うよう、先読みで書く
+_BLANK_LINE_START = re.compile(r"\n(?=[ \t]*\n)")
 # HTML の箱の中の箇条書きの印。冒頭の字数には数えない（要約の箱は、図と同じ見た目の部品として扱う）
 BOX_ITEM = "•"
 
@@ -621,10 +633,39 @@ def _take_fences(raw: str) -> tuple[str, list[str], list[int]]:
     return "\n".join(out), fences, unclosed
 
 
-def _html_block_to_lines(m: re.Match) -> str:
+def _md_html_blocks(raw: str) -> list[tuple[int, int]]:
+    """Markdown の中の HTML の塊の範囲（始まり, 終わり）を、前から重ならないように返す。
+
+    開きタグの後ろで最初の空き行より前に、同じ名前の閉じタグ（大小は問わない・後ろは行末まで空白だけ）が
+    あれば、最初のその閉じタグまでを1つの塊とする。無ければ、その開きタグは塊にならない。
+    """
+    blanks = [m.start() for m in _BLANK_LINE_START.finditer(raw)]
+    closes: dict[str, list[re.Match]] = {}
+    for m in _MD_HTML_CLOSE.finditer(raw):
+        closes.setdefault(m.group(1).lower(), []).append(m)
+    close_starts = {tag: [m.start() for m in ms] for tag, ms in closes.items()}
+    blocks: list[tuple[int, int]] = []
+    pos = 0
+    for m in _MD_HTML_OPEN.finditer(raw):
+        if m.start() < pos:
+            continue
+        tag = m.group(1).lower()
+        starts = close_starts.get(tag)
+        if not starts:
+            continue
+        i = bisect.bisect_left(starts, m.end())
+        b = bisect.bisect_left(blanks, m.end())
+        limit = blanks[b] if b < len(blanks) else len(raw)
+        if i < len(starts) and starts[i] < limit:
+            pos = closes[tag][i].end()
+            blocks.append((m.start(), pos))
+    return blocks
+
+
+def _html_block_to_lines(block: str) -> str:
     """Markdown の中の HTML の塊を、本文の行に置き換える。箇条書きの項目には BOX_ITEM の印を付ける。"""
     p = _TextParser()
-    p.feed(m.group(0))
+    p.feed(block)
     p.close()
     lines = []
     for ln in "".join(p.prose).split("\n"):
@@ -704,7 +745,31 @@ def _mark_table_rows(raw: str) -> tuple[str, int]:
 _DETAILS_TAG = re.compile(r"(?i)<(/?)details(?=[\s/>])([^>]*)>")
 # 属性の名前としての open（値の中の "open" には当てない）
 _OPEN_ATTR = re.compile(r"""(?i)(?:^|\s)open(?=\s|=|/|$)(?=(?:[^"']|"[^"]*"|'[^']*')*$)""")
-_SUMMARY = re.compile(r"(?is)<summary\b[^>]*>.*?</summary\s*>")
+_SUMMARY_OPEN = re.compile(r"(?i)<summary\b[^>]*>")
+_SUMMARY_CLOSE = re.compile(r"(?i)</summary\s*>")
+
+
+def _strip_summaries(text: str) -> str:
+    """<summary> から、その後ろで最初の </summary> までを外す（閉じない <summary> はそのまま残す）。
+
+    1つの正規表現で .*? と書くと、閉じない <summary> ごとに文書の終わりまで探し直して遅くなるので、
+    閉じの位置を先に集めて二分探索で組み合わせる。
+    """
+    closes = list(_SUMMARY_CLOSE.finditer(text))
+    close_starts = [m.start() for m in closes]
+    parts: list[str] = []
+    pos = 0
+    while True:
+        m = _SUMMARY_OPEN.search(text, pos)
+        if not m:
+            break
+        i = bisect.bisect_left(close_starts, m.end())
+        if i == len(closes):
+            # この後ろに閉じが無ければ、後ろの開きにも閉じは無い
+            break
+        parts.append(text[pos : m.start()])
+        pos = closes[i].end()
+    return "".join(parts) + text[pos:]
 
 
 def _folded_chars_markdown(raw: str) -> int:
@@ -716,22 +781,26 @@ def _folded_chars_markdown(raw: str) -> int:
     masked = _INLINE_CODE.sub(lambda m: " " * len(m.group(0)), raw)
     regions: list[tuple[int, int]] = []
     stack: list[bool] = []  # 開いている <details> ごとに、閉じた折りたたみか
+    folded_depth = 0  # stack のうち閉じた折りたたみの数
     start = 0
     for m in _DETAILS_TAG.finditer(masked):
         if not m.group(1):
             folded = not _OPEN_ATTR.search(m.group(2))
-            if folded and not any(stack):
+            if folded and not folded_depth:
                 start = m.end()
             stack.append(folded)
+            folded_depth += folded
         elif stack:
             # 外側に閉じた折りたたみが無い、閉じた折りたたみが終わった所で1つの範囲にする
-            if stack.pop() and not any(stack):
-                regions.append((start, m.start()))
-    if any(stack):
+            if stack.pop():
+                folded_depth -= 1
+                if not folded_depth:
+                    regions.append((start, m.start()))
+    if folded_depth:
         regions.append((start, len(masked)))
     total = 0
     for a, b in regions:
-        inner = _SUMMARY.sub("", masked[a:b])
+        inner = _strip_summaries(masked[a:b])
         # 中の折りたたみは外側の範囲に含めて数え済みなので、中では数えない（再帰を1段で止める）
         prose = _extract_markdown(inner, count_folds=False).prose
         total += sum(_visible_len(t) for k, t in classify_blocks(prose) if k != "code")
@@ -753,15 +822,22 @@ def _extract_markdown(raw: str, count_folds: bool = True) -> Extracted:
     figures += sum(1 for f in fences if _DIAGRAM_FENCE.match(f))
     raw, tables = _mark_table_rows(raw)
     label_bullets = len(_LABEL_BULLET_MD.findall(raw))
-    for m in _MD_HTML_BLOCK.finditer(raw):
-        tables += len(re.findall(r"(?i)<table\b", m.group(0)))
-        label_bullets += len(_LABEL_BULLET_HTML.findall(m.group(0)))
-    raw = _MD_HTML_BLOCK.sub(_html_block_to_lines, raw)
+    blocks = _md_html_blocks(raw)
+    parts: list[str] = []
+    prev = 0
+    for a, b in blocks:
+        block = raw[a:b]
+        tables += len(re.findall(r"(?i)<table\b", block))
+        label_bullets += len(_LABEL_BULLET_HTML.findall(block))
+        parts += [raw[prev:a], _html_block_to_lines(block)]
+        prev = b
+    raw = "".join(parts) + raw[prev:]
     raw = _TABLE_RULE.sub("", raw)
     # 下線で書く見出し（setext）は、見出しの印に置き換える
-    # コードの印の行の下の横線は見出しの下線ではないので除く
-    raw = re.sub(r"(?m)^(?![ \t]*(?:[-*+>#|]|〔コード〕))([^\n]*\S[^\n]*)\n=+[ \t]*$", r"# \1", raw)
-    raw = re.sub(r"(?m)^(?![ \t]*(?:[-*+>#|]|〔コード〕))([^\n]*\S[^\n]*)\n-{3,}[ \t]*$", r"## \1", raw)
+    # コードの印の行の下の横線は見出しの下線ではないので除く。
+    # 空白でない字を含む行は先読みで確かめる（[^\n]*\S[^\n]* と書くと、長い1行で手戻りが字数の2乗になる）
+    raw = re.sub(r"(?m)^(?![ \t]*(?:[-*+>#|]|〔コード〕))(?=[^\n]*\S)([^\n]+)\n=+[ \t]*$", r"# \1", raw)
+    raw = re.sub(r"(?m)^(?![ \t]*(?:[-*+>#|]|〔コード〕))(?=[^\n]*\S)([^\n]+)\n-{3,}[ \t]*$", r"## \1", raw)
     raw = _HR.sub("", raw)
     # 画像の代替文は本文として読まれないので外す（段落や字数に入れない）
     raw = _IMAGE.sub("", raw)
@@ -1030,13 +1106,14 @@ def render(path: Path, rep: Report, max_chars: int, max_sentence: int) -> str:
     if rep.unclosed_fences:
         where = "・".join(f"{n}行目" for n in rep.unclosed_fences[:5])
         more = f" ほか {len(rep.unclosed_fences) - 5} か所" if len(rep.unclosed_fences) > 5 else ""
+        # 直し方を1行目に置き、理由と、閉じたつもりのときの原因は後ろの行に分ける
         must.append(
             f"閉じていないコードの囲み（コードブロック）があります（{where}{more}で開いたもの）。"
-            "表示では、そこから文書の終わりまでがコードになります。この結果の数えにも、その後ろの本文は入っていません。"
-            "コードの終わりに、開きの行と同じ字（` か ~）を同じ数以上並べた行を足してから、もう一度数えてください。"
-            "その行を閉じのつもりで書いたのなら、原因は次のどちらかです。"
-            "（1）前の囲みの中に ``` を書いて、そこで先に閉じた。外側の囲みの開きと閉じを ```` （4つ）にしてください。"
-            "（2）箇条書きの中で開いた囲みの閉じを、開きの ``` より浅く字下げした。開きと同じ位置まで字下げしてください。"
+            "コードの終わりに、開きの行と同じ字（` か ~）を同じ数以上並べた行を足してから、もう一度数えてください。\n"
+            "    - 表示では、そこから文書の終わりまでがコードになります。この結果の数えにも、その後ろの本文は入っていません。\n"
+            "    - 閉じの行を書いたつもりなら、原因は次のどちらかです。\n"
+            "      （1）前の囲みの中に ``` を書いて、そこで先に閉じた。外側の囲みの開きと閉じを ```` （4つ）にしてください。\n"
+            "      （2）箇条書きの中の囲みの閉じを、開きの ``` より浅く字下げした。開きと同じ位置まで字下げしてください。"
         )
 
     # 折りたたみの中は、開いた人だけが読むので本文の字数の目安に入れない（言い換え語や長い文は中でも数える）
@@ -1055,6 +1132,13 @@ def render(path: Path, rep: Report, max_chars: int, max_sentence: int) -> str:
         )
     else:
         note.append(f"本文は {rep.chars - rep.folded_chars:,} 字です（目安 {max_chars:,} 字以内{folded_note}）。")
+        # 全部を折りたたみに入れると字数の目安を逃れられるので、目安を超える分の大半が中にあるときは確かめさせる。
+        # 細部を折りたたみへ移す直し方でも中が多くなりうるので、要直しではなく参考にする
+        if rep.chars > max_chars and rep.folded_chars > rep.chars - rep.folded_chars:
+            note.append(
+                f"全体 {rep.chars:,} 字のうち {rep.folded_chars:,} 字が折りたたみの中です。"
+                "開かずに読める本文だけで、目的・結論・判断に要ることが分かるか確かめてください。"
+            )
 
     if rep.long_sentences:
         lines = "\n".join(f"    - {short(s)}（{len(s)}字）" for s in rep.long_sentences[:5])

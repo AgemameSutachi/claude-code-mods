@@ -1,5 +1,6 @@
 """check_readability.py のテスト。"""
 
+import re
 import sys
 from pathlib import Path
 
@@ -601,6 +602,16 @@ def test_unclosed_fence_warning_in_output(tmp_path, capsys):
     assert cr.main([str(f)]) == 0
     out = capsys.readouterr().out
     assert "閉じていないコードの囲み（コードブロック）があります（5行目で開いたもの）" in out
+    # 1行目は直し方で終わり、理由と原因の2択は後ろの行に分ける
+    first = next(ln for ln in out.splitlines() if "閉じていないコードの囲み" in ln)
+    assert first.endswith("もう一度数えてください。")
+    assert "（1）" not in first and "（2）" not in first
+    # 2択は「原因は次のどちらかです」の項目より1段深く置く
+    lines = out.splitlines()
+    cause = next(i for i, ln in enumerate(lines) if "原因は次のどちらか" in ln)
+    choice = lines[cause + 2]
+    assert choice.lstrip().startswith("（2）")
+    assert len(choice) - len(choice.lstrip()) > len(lines[cause]) - len(lines[cause].lstrip())
     # 閉じた囲みだけの資料では出ない
     f.write_text("# 題\n\n本文です。\n\n```\nコード\n```\n", encoding="utf-8")
     cr.main([str(f)])
@@ -930,6 +941,17 @@ def test_nested_and_unclosed_folds():
     assert cr.analyze(md(unclosed), 80).folded_chars == len(FOLD_BODY)
 
 
+@pytest.mark.parametrize("unit", ["<details>\n", "<details>", "<details><summary>要約\n"])
+def test_many_unclosed_details_are_fast(unit):
+    # 閉じない <details>・<summary> が空き行無しに何千も並んでも、探し直しや長い1行の手戻りで遅くならない
+    import time
+
+    raw = "本文です。\n\n" + unit * 5000
+    t = time.perf_counter()
+    cr.analyze(md(raw), 80)
+    assert time.perf_counter() - t < 3
+
+
 def test_details_in_code_is_not_a_fold():
     raw = f"本文。`<details>` と書く。\n\n```\n<details>\n```\n\n{FOLD_BODY}\n"
     assert cr.analyze(md(raw), 80).folded_chars == 0
@@ -943,6 +965,40 @@ def test_render_excludes_fold_from_body_chars(tmp_path, capsys):
     assert "本文が" not in out  # 本文の字数の目安を超えたとは言わない
     assert "本文は 8 字です（目安 3,000 字以内・折りたたみの中の 3,300 字は除いた）" in out
     assert "図も表もありません（折りたたみの中を含めて 3,308 字）" in out
+    # 目安を超える分のほとんどを折りたたみに入れたときは、開かずに読める本文で足りるか参考として確かめさせる
+    # （細部を折りたたみへ移す直し方でも出るので、要直しにはしない）
+    assert "全体 3,308 字のうち 3,300 字が折りたたみの中です" in out.split("【参考】")[1]
+
+
+def test_render_no_fold_warning_when_most_is_outside(tmp_path, capsys):
+    f = tmp_path / "a.md"
+    body = "本文です。" * 400  # 2,000 字
+    folded = "畳んだ文です。" * 200  # 1,400 字。全体は目安を超えるが、中は外より少ない
+    f.write_text(f"{body}\n\n<details>\n<summary>詳しく</summary>\n\n{folded}\n\n</details>\n", encoding="utf-8")
+    cr.main([str(f)])
+    out = capsys.readouterr().out
+    assert "本文は 2,003 字です" in out  # 要約の「詳しく」は本文に入る
+    assert "折りたたみの中です" not in out
+    # 目安以内に収まる小さな資料なら、中が多くても言わない
+    f.write_text("本文です。\n\n<details>\n\n" + "畳んだ文です。" * 20 + "\n\n</details>\n", encoding="utf-8")
+    cr.main([str(f)])
+    assert "折りたたみの中です" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "a<summary>x</summary>b",
+        "a<summary>x</summary>b<summary>y",
+        "<SUMMARY class='s'>x\n</summary >b<summary>y</summary>c",
+        "a<summary>x<summary>y</summary>z</summary>",
+        "<summary>a",
+        "",
+    ],
+)
+def test_strip_summaries_matches_lazy_regex(raw):
+    old = re.sub(r"(?is)<summary\b[^>]*>.*?</summary\s*>", "", raw)
+    assert cr._strip_summaries(raw) == old
 
 
 @pytest.mark.parametrize(
