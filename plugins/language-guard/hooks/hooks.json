@@ -1,0 +1,30 @@
+{
+  "description": "日本語でない文が画面に出たら、日本語で言い直させる",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "command": "for p in python3 python py; do \"$p\" -c \"import sys; sys.exit(sys.version_info < (3, 8))\" </dev/null >/dev/null 2>&1 && exec \"$p\" \"${CLAUDE_PLUGIN_ROOT}/hooks/language_guard.py\"; done; echo \"language-guard: Python 3.8 以降が見つかりません\" >&2; exit 1",
+            "timeout": 10,
+            "onFailure": "continue"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "command": "for p in python3 python py; do \"$p\" -c \"import sys; sys.exit(sys.version_info < (3, 8))\" </dev/null >/dev/null 2>&1 && exec \"$p\" \"${CLAUDE_PLUGIN_ROOT}/hooks/language_guard.py\"; done; echo \"language-guard: Python 3.8 以降が見つかりません\" >&2; exit 1",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

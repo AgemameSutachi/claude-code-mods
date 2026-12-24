@@ -1,6 +1,6 @@
-# Claude Code の mod とスキル（sutachi-mods）
+# Claude Code の mod・スキル・フック（sutachi-mods）
 
-Claude Code の mod とスキルを、plugin としてまとめて置いているマーケットプレイスです。
+Claude Code の mod・スキル・フックを、plugin としてまとめて置いているマーケットプレイスです。
 どれも個別に入れられます。
 
 | 名前 | 種類 | 動く環境 | 何をするか |
@@ -8,6 +8,7 @@ Claude Code の mod とスキルを、plugin としてまとめて置いてい�
 | [file-browser](#mod-file-browser-と-session-memo) | mod | Windows の Claude Desktop | 作業ディレクトリのファイルをペインに一覧する |
 | [session-memo](#mod-file-browser-と-session-memo) | mod | Windows の Claude Desktop | セッションごとのメモを1枚持つ |
 | [readable-docs](#スキル-readable-docs) | スキル | どこでも | 人が読む資料を読みやすく書く決まりと、読みやすさを数えるスクリプト |
+| [language-guard](#フック-language-guard) | フック | Claude Code 2.1.295 以降と Python 3.8 以降。Windows では Git Bash も（確かめたのは Linux だけ） | 英語や中国語で出た文を見つけて、日本語で言い直させる |
 
 入れるときは、最初にマーケットプレイスを1回足してから、使いたいものを入れます。
 
@@ -107,6 +108,27 @@ python plugins/readable-docs/skills/readable-docs/check_readability.py <資料�
 
 決まりの多くは、公用文作成の考え方（文化審議会）・やさしい日本語のガイドライン・米英の平易な言葉の指針・Google と Microsoft の文章の決まりなど、18の方式に共通するものです。
 段落・冒頭・図表の目安は、作者のブログ（blog.sutachi.jp）で、よく読まれる記事30本と AI が書いた記事72本を測って比べた数字から取りました。詳しくは `background.md` にあります。
+
+## フック: language-guard
+
+Claude Code に「日本語で答えて」と頼んでも、作業の途中の短い文が英語や中国語で出ることがあります。language-guard は、その文を見つけて Claude に日本語で言い直させるフックです。フックは、決まった時点で Claude Code が動かすスクリプトです。
+
+ツールを呼ぶ直前に見つけると、その呼び出しを一度断ります。止まる直前に見つけると、停止を差し戻します。一度画面に出た文は消えず、日本語の文がその後に続けて出ます。
+英語の下書きを頼んだときも、コードブロックや引用に入っていなければ止めます。
+
+### 入れ方
+
+前に公開した language-hook を入れている人は、先に古い方を消してください（[消し方](plugins/language-guard/README.md#前の版の-language-hook-を入れている場合)）。両方が入っていると、同じ文で二重に言い直させることがあります。
+Windows では Git Bash（Git for Windows に入っています）も要ります。
+
+```
+/plugin marketplace add AgemameSutachi/claude-code-mods
+/plugin install language-guard@sutachi-mods
+```
+
+入れたら、Claude Code を開き直してください。
+
+設定・記録に残るもの・消し方・分かっている限界は、[language-guard の説明](plugins/language-guard/README.md)にあります。動作を確かめたのは、Linux でフックを直接動かしたときだけです。
 
 ## ライセンス
 

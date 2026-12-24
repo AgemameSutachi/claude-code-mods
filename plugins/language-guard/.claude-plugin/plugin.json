@@ -1,0 +1,7 @@
+{
+  "name": "language-guard",
+  "version": "0.1.0",
+  "description": "画面に出た英語や中国語の文を見つけて、同じ内容を日本語で言い直させるフック",
+  "author": { "name": "AgemameSutachi" },
+  "license": "MIT"
+}
