@@ -1,7 +1,7 @@
 {
   "name": "sutachi-mods",
   "owner": { "name": "AgemameSutachi" },
-  "description": "Claude Code の mod・スキル・フックの置き場: ファイル一覧（file-browser）・セッションごとのメモ（session-memo）・読める資料の書き方（readable-docs）・日本語での言い直し（language-guard）",
+  "description": "Claude Code の mod・スキル・フックの置き場: ファイル一覧（file-browser）・セッションごとのメモ（session-memo）・読める資料の書き方（readable-docs）・日本語での書き直し（language-guard）",
   "plugins": [
     {
       "name": "file-browser",
@@ -21,7 +21,7 @@
     {
       "name": "language-guard",
       "source": "./plugins/language-guard",
-      "description": "画面に出た英語や中国語の文を見つけて、同じ内容を日本語で言い直させる"
+      "description": "最後の返答が英語や中国語なら、日本語で書き直させる"
     }
   ]
 }

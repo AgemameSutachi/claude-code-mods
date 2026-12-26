@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""日本語でない文が画面に出たら、同じ内容を日本語で言い直させるフック（標準ライブラリだけで動く）。
+"""最後の返答が日本語でなければ、日本語で書き直させるフック（標準ライブラリだけで動く）。
 
-「日本語で答えて」と指示しても、ツール呼び出しの合間の短い1文が英語や中国語で出ることがある。
-出た文は取り消せないので、次のツールの前か、止まる前に見つけて言い直させる。
+「日本語で答えて」と指示しても、返答が英語や中国語で出ることがある。
+出た文は取り消せないので、止まる前に見つけて書き直させる。
+ツール呼び出しの合間の文（途中の文）は、画面によっては折り畳まれる。既定では書き直させず、念押しだけを送る。
+設定の target を all にすると、途中の文も書き直させる。
 
 イベント:
-    PreToolUse: 直前までの発言に日本語でない文があれば、そのツール呼び出しを断る（permissionDecision=deny）
-    Stop:       最後の発言までを見て、日本語でない文があれば停止を差し戻す（decision=block）
+    Stop:       最後のツール呼び出しより後の文（最後の返答）を見て、日本語でない文があれば
+                停止を差し戻す（decision=block）。途中の文は数を記録するだけ
+                （target が all なら、途中の文もまとめて差し戻す）
+    PreToolUse: それまでの文を途中の文として見て、日本語でない文があれば念押しを足す。呼び出しは断らない
+                （target が all でも同じ。断るとツールの呼び直しで手数が増えるため）
 
 判定（decide・純関数）:
     - 見るのは、最後の人の入力より後のアシスタントの text だけ（thinking・ツールの引数や結果は見ない）
@@ -15,16 +20,17 @@
     - 仮名が1字でもある文は日本語とみなす（「・」と「ー」は英文にも混じるので仮名に数えない）
     - 仮名が無く漢字が10字以上で、簡体字があるか、的・了・是・在 が目立つ文は「中国語など」
     - 仮名が無く、識別子でない英単語が4語以上ある文は「英語など」
-    - 一度数えた文はセッションごとに覚え、二度数えない
+    - 一度差し戻した文はセッションごとに覚え、同じ文では二度止めない
 
 止め続けないための決まり:
-    - 続けて断る・差し戻すのは、2つのイベントを合わせて2回まで。3回目は通す
-      回数を0に戻すのは、3回目を通したときと、新しく見つかる文が無いまま止まれたときだけ
-    - 覚え書き（状態）を保存できないときは断らない（同じ文で何度も止めてしまうため）
+    - 続けて差し戻すのは2回まで。3回目は通す
+      回数を0に戻すのは、3回目を通したときと、対象の文に新しく見つかる文が無いまま止まれたときだけ
+    - 覚え書き（状態）を保存できないときは差し戻さない（同じ文で何度も止めてしまうため）
     - 判定できない・例外のときは黙って通す
 
 設定: <設定の家>/language-guard/config.json
-    {"mode": "enforce" | "shadow" | "off", "log_text": true | false}
+    {"mode": "enforce" | "shadow" | "off", "target": "final" | "all", "log_text": true | false}
+    呼ばれるたびに読むので、書き換えは次の判定から効く
     設定の家は、環境変数 CLAUDE_CONFIG_DIR があればその値、無ければ ~/.claude
 記録: 同じフォルダの language-guard.jsonl ／ 状態: 同じフォルダの state/
 
@@ -43,7 +49,9 @@ import time
 from datetime import datetime
 
 MODES = ("enforce", "shadow", "off")
-# 続けて断る・差し戻す回数の上限（PreToolUse と Stop で共有する）
+# 書き直させる対象（final＝最後の返答だけ・all＝途中の文も含める）。先頭が既定
+TARGETS = ("final", "all")
+# 続けて差し戻す回数の上限
 MAX_STREAK = 2
 # セッションごとに覚えておく文のハッシュの数（今のターンの文は、これを超えても覚えておく）
 MAX_SEEN = 400
@@ -197,35 +205,28 @@ def _shown(found):
     return shown + more
 
 
-_ESCAPE_HINT = (
-    "頼まれた外国語の文・引用・エラーの写しは、コードブロックか「」に入れれば対象外です。"
-    "誤検知なら、言い直さずに%sください（同じ文は二度数えません）。"
-)
-_STOP_HINT = _ESCAPE_HINT % "そのまま終えて"
-_DENY_HINT = _ESCAPE_HINT % "同じ操作をそのままやり直して"
-
-
-def stop_reason(found):
+def stop_reason(found, target):
     """停止を差し戻すときの文面。"""
-    return "次の文が日本語ではありませんでした: %s。" "同じ内容を日本語で書き直してください（コード・識別子・コマンドはそのままでかまいません）。%s" % (
-        _shown(found),
-        _STOP_HINT,
-    )
-
-
-def deny_reason(found):
-    """ツール呼び出しを断るときの文面。"""
-    return (
-        "ツールの中身の問題ではありません。直前の発言に日本語でない文がありました: %s。"
-        "同じ内容を日本語で書き直してから、同じ呼び出しをやり直してください"
-        "（コード・識別子・コマンドはそのままでかまいません）。%s"
-        % (_shown(found), _DENY_HINT)
+    if target == "all":
+        head = (
+            "最後の入力より後の文に、日本語でないものがありました: %s。"
+            "日本語でなかった文の内容を、1回にまとめて日本語で書き直してください"
+            "（日本語で書けている文の繰り返しは要りません。コード・識別子・コマンドはそのままでかまいません）。"
+        )
+    else:
+        head = (
+            "最後の返答に日本語でない文がありました: %s。"
+            "最後の返答を日本語で書き直してください（コード・識別子・コマンドはそのままでかまいません）。"
+        )
+    return head % _shown(found) + (
+        "頼まれた外国語の文・引用・エラーの写しは、コードブロックか「」に入れれば対象外です。"
+        "誤検知なら、書き直さずにそのまま終えてください（一度差し戻した文では二度止めません）。"
     )
 
 
 REMIND_TEXT = (
     "念押し: 少し前に日本語でない文が出ました。ツール呼び出しの合間の短い1文も含め、"
-    "ユーザーに見える文はすべて日本語で書いてください。"
+    "次の文から日本語で書いてください。済んだ文の書き直しは、停止を差し戻されて求められたときだけにしてください。"
 )
 
 
@@ -246,54 +247,75 @@ def _is_prompt(row):
     return False
 
 
-def split_turns(lines):
-    """会話記録の行を (前のターンの並び, 最後の入力より後の text) に分ける。
+def turns_of(lines):
+    """会話記録の行から、入力ごとの (途中の文の並び, 最後の返答の並び) を返す。文の無い入力は入れない。"""
+    turns, block = [], []
 
-    前のターンのうち、text が無いものは入れない。最後の入力より後に text が無ければ空を返す。
-    """
-    turns, current = [], []
+    def close():
+        mid, final = split_reply(block)
+        if mid or final:
+            turns.append((mid, final))
+        block.clear()
+
     for line in lines:
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        # サブエージェントの中のやり取りは画面に出ないので読まない
         if not isinstance(row, dict) or row.get("isSidechain") is True:
             continue
         if _is_prompt(row):
-            if current:
-                turns.append(current)
-            current = []
+            close()
+        elif row.get("type") == "assistant":
+            block.append(line)
+    close()
+    return turns
+
+
+def split_reply(lines):
+    """最後の入力より後の文を (途中の文の並び, 最後の返答の並び) に分ける。
+
+    最後の返答は、最後のツール呼び出しより後の文。それより前は途中の文。
+    """
+    mid, final = [], []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("isSidechain") is True:
+            continue
+        if _is_prompt(row):
+            mid, final = [], []
             continue
         message = row.get("message")
         if row.get("type") != "assistant" or not isinstance(message, dict):
             continue
         content = message.get("content")
         for item in content if isinstance(content, list) else []:
-            if isinstance(item, dict) and item.get("type") == "text":
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("type") or "")
+            if kind == "text":
                 text = str(item.get("text") or "")
                 if text.strip():
-                    current.append(text)
-    return turns, current
+                    final.append(text)
+            elif kind.endswith("tool_use"):
+                mid += final
+                final = []
+    return mid, final
 
 
-def turns_of(lines):
-    """会話記録の行から、ターンごとのアシスタントの text の並びを返す。"""
-    turns, current = split_turns(lines)
-    return turns + [current] if current else turns
-
-
-def last_turn(path, tail):
-    """最後の入力より後の text の並び（無ければ空）。末尾 tail バイトだけ読む。"""
+def last_reply(path, tail):
+    """会話記録の末尾 tail バイトから (途中の文の並び, 最後の返答の並び) を返す。"""
     try:
         with open(path, "rb") as handle:
             handle.seek(max(0, os.path.getsize(path) - tail))
             raw = handle.read().decode("utf-8", errors="replace")
     except (OSError, ValueError):
-        return []
+        return [], []
     # splitlines は U+2028 などでも切るので、改行だけで切る
-    # 今のターンにまだ文が無いとき、前のターンの文を返さない
-    return split_turns(raw.split("\n"))[1]
+    return split_reply(raw.split("\n"))
 
 
 # ---------------------------------------------------------------- 設定・状態・記録
@@ -326,7 +348,7 @@ def load_config():
     ファイルが無ければ既定（enforce）。読めない・値が違うときは、断らない shadow にする
     （off と書こうとして書き損じた人の作業を止めないため）。
     """
-    cfg = {"mode": "enforce", "log_text": False}
+    cfg = {"mode": "enforce", "target": TARGETS[0], "log_text": False}
     try:
         # メモ帳が付ける BOM があっても読めるようにする
         with open(config_path(), encoding="utf-8-sig") as handle:
@@ -356,6 +378,12 @@ def load_config():
     else:
         cfg["mode"] = "shadow"
         problems.append("mode は enforce・shadow・off のどれかです。shadow で動きます")
+    target = data.get("target", TARGETS[0])
+    target = target.strip().lower() if isinstance(target, str) else target
+    if target in TARGETS:
+        cfg["target"] = target
+    else:
+        problems.append("target は final か all です。final で動きます")
     cfg["log_text"] = data.get("log_text") is True
     if not isinstance(data.get("log_text", False), bool):
         problems.append("log_text は引用符なしの true か false です。false で動きます")
@@ -375,11 +403,14 @@ def load_state(session_id):
         value = data.get(key)
         return value if type(value) is int and value > 0 else 0
 
-    seen = data.get("seen")
+    def hashes(key):
+        value = data.get(key)
+        value = value if isinstance(value, list) else []
+        return [item for item in value if isinstance(item, str)]
+
     return {
-        "seen": (
-            [s for s in seen if isinstance(s, str)] if isinstance(seen, list) else []
-        ),
+        "seen": hashes("seen"),
+        "mid_seen": hashes("mid_seen"),
         "streak": number("streak"),
         "remind_left": min(REMIND_CAP, number("remind_left")),
     }
@@ -438,6 +469,33 @@ def record(row):
 # ---------------------------------------------------------------- 本体
 
 
+def reply_hits(mid, final, last):
+    """(途中の文の当たり, 最後の返答の当たり) を返す。last は入力の最後の発言（無ければ空）。
+
+    会話記録は書き込みが遅れることがあり、最後の発言の欄は複数の文をつないだ物のことがある。
+    - 記録の最後の返答と欄が重ならなければ、記録の側は古い文なので途中の文として扱う
+    - 欄の中の、途中の文と同じ文は数えない
+    このため、最後の返答がまだ記録に無いか書きかけのとき、外国語の文を見逃すことがある
+    （途中の文を差し戻さないほうを優先した）。
+    """
+    # 改行や空白の違いだけで「重ならない」と読まないよう、空白をそろえて比べる
+    last = last if isinstance(last, str) else ""
+    flat = " ".join(last.split())
+    flats = [" ".join(text.split()) for text in final]
+    if flat and not any(text in flat or flat in text for text in flats):
+        mid, final = mid + final, []
+    mid_hits = decide(mid)
+    hits = decide(final)
+    skip = {digest(sentence) for sentence, _ in mid_hits + hits}
+    return mid_hits, hits + decide([last], skip)
+
+
+def merge_hits(mid_hits, hits):
+    """途中の文の当たりと最後の返答の当たりを、重なりを除いてつなぐ（対象が all のときに使う）。"""
+    keys = {digest(sentence) for sentence, _ in hits}
+    return [hit for hit in mid_hits if digest(hit[0]) not in keys] + hits
+
+
 def remember(seen, hits, event):
     """覚えておくハッシュの並びを返す（古い順）。今のターンの文は必ず残す。
 
@@ -468,79 +526,87 @@ def handle(raw, cfg, problem=""):
     if not (isinstance(session_id, str) and session_id):
         return None
 
-    texts = []
+    mid, final = [], []
     transcript = payload.get("transcript_path")
     if isinstance(transcript, str) and transcript:
         tail = PRE_TOOL_TAIL if event == "PreToolUse" else STOP_TAIL
-        texts = last_turn(os.path.expanduser(transcript), tail)
-    if event == "Stop":
+        mid, final = last_reply(os.path.expanduser(transcript), tail)
+    last = ""
+    if event == "PreToolUse":
+        # これからツールを呼ぶので、ここまでの文はすべて途中の文
+        mid, final = mid + final, []
+    else:
         # 停止の時点では、最後の発言がまだ会話記録に無いことがある
         last = payload.get("last_assistant_message")
-        if isinstance(last, str) and last.strip():
-            texts.append(last)
 
     state = load_state(session_id)
     before = json.dumps(state)
     enforce = cfg["mode"] == "enforce"
-    hits = decide(texts)
-    known = set(state["seen"])
-    found = [hit for hit in hits if digest(hit[0]) not in known]
+    # 差し戻すのは found。対象が final なら最後の返答だけで、途中の文（mid_found）は念押しと記録だけ。
+    # 対象が all なら、停止のときに途中の文も found に入れる。
+    # 途中で数えただけの文は、まだ一度も差し戻していないので、最後の返答とは別に覚える
+    mid_hits, hits = reply_hits(mid, final, last)
+    if cfg["target"] == "all" and event == "Stop":
+        hits = merge_hits(mid_hits, hits)
+    seen = set(state["seen"])
+    found = [hit for hit in hits if digest(hit[0]) not in seen]
+    known = seen | set(state["mid_seen"])
+    mid_found = [hit for hit in mid_hits if digest(hit[0]) not in known]
     state["seen"] = remember(state["seen"], hits, event)
+    state["mid_seen"] = remember(state["mid_seen"], mid_hits, event)
     row = {
         "event": event,
         "mode": cfg["mode"],
+        "target": cfg["target"],
         "session": session_id,
         "count": len(found),
+        "mid_count": len(mid_found),
         "blocked": False,
     }
     if problem:
         row["problem"] = problem
     answer = None
-    if found:
-        row["kinds"] = sorted({kind for _, kind in found})
+    if found or mid_found:
+        row["kinds"] = sorted({kind for _, kind in found + mid_found})
         if cfg["log_text"]:
-            row["sentences"] = [text[:160] for text, _ in found[:3]]
+            row["sentences"] = [
+                text[:160]
+                for text, _ in (found + [hit for hit in mid_found if hit not in found])[
+                    :3
+                ]
+            ]
         if enforce:
             state["remind_left"] = min(REMIND_CAP, state["remind_left"] + REMIND_STEP)
-            if state["streak"] >= MAX_STREAK:
-                row["passed"] = "続けて %d 回断ったので通した" % MAX_STREAK
-                state["streak"] = 0
-            else:
-                row["blocked"] = True
-                state["streak"] += 1
-                if event == "Stop":
-                    answer = {"decision": "block", "reason": stop_reason(found)}
-                else:
-                    answer = {
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": deny_reason(found),
-                        }
-                    }
-    else:
-        # ツールの前では、日本語に直っていても続けた回数を戻さない。
-        # 戻すと「差し戻し→断り→日本語でツール1回」の繰り返しで、上限に届かなくなる
-        if event == "Stop":
+    if found and enforce:
+        if state["streak"] >= MAX_STREAK:
+            row["passed"] = "続けて %d 回差し戻したので通した" % MAX_STREAK
             state["streak"] = 0
-        if event == "PreToolUse" and enforce and state["remind_left"] > 0:
-            # 念押しだけを足す。許可の判定には口を出さない
-            state["remind_left"] -= 1
-            answer = {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "additionalContext": REMIND_TEXT,
-                }
+        else:
+            row["blocked"] = True
+            state["streak"] += 1
+            answer = {"decision": "block", "reason": stop_reason(found, cfg["target"])}
+    elif event == "Stop":
+        # ツールの前では、続けた回数を戻さない。
+        # 戻すと「差し戻し→ツール1回→外国語で停止」の繰り返しで、上限に届かなくなる
+        state["streak"] = 0
+    if event == "PreToolUse" and enforce and state["remind_left"] > 0:
+        # 念押しだけを足す。許可の判定には口を出さない
+        state["remind_left"] -= 1
+        answer = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": REMIND_TEXT,
             }
+        }
 
     if json.dumps(state) != before and not save_state(session_id, state):
-        # 覚えられないまま断ると、同じ文で何度も止めてしまう
+        # 覚えられないまま差し戻すと、同じ文で何度も止めてしまう
         answer = None
         row["blocked"] = False
-        row["problem"] = "状態を保存できないので断らなかった"
+        row["problem"] = "状態を保存できないので差し戻さなかった"
     if event == "Stop":
         prune_states()
-    if event == "Stop" or found:
+    if event == "Stop" or mid_found:
         record(row)
     return answer
 
@@ -569,6 +635,7 @@ def show_config():
     print("設定ファイル: %s" % config_path())
     print("  %s" % ("あり" if os.path.exists(config_path()) else "なし（既定で動く）"))
     print("mode: %s" % cfg["mode"])
+    print("target: %s" % cfg["target"])
     print("log_text: %s" % ("true" if cfg["log_text"] else "false"))
     print("記録: %s" % log_path())
     if problem:
@@ -579,7 +646,7 @@ def show_config():
 
 def replay(paths):
     """会話記録を読み、当たる文をターンごとに表示する（何も書かない）。"""
-    total = hits = failed = 0
+    total = hits = final_hits = failed = 0
     for path in paths:
         try:
             with open(path, encoding="utf-8", errors="replace") as handle_:
@@ -593,16 +660,22 @@ def replay(paths):
             failed = 1
             continue
         seen = []
-        for number, texts in enumerate(turns, 1):
+        for number, (mid, final) in enumerate(turns, 1):
             total += 1
-            found = decide(texts, seen)
-            seen += [digest(s) for s, _ in found]
-            if found:
+            parts = []
+            for label, texts in (("途中の文", mid), ("最後の返答", final)):
+                found = decide(texts, seen)
+                seen += [digest(s) for s, _ in found]
+                if found:
+                    parts.append("%s %s" % (label, _shown(found)))
+                    if texts is final:
+                        final_hits += 1
+            if parts:
                 hits += 1
-                print("%d 回目の入力の後: %s" % (number, _shown(found)))
+                print("%d 回目の入力の後: %s" % (number, " ｜ ".join(parts)))
     print(
         "Claude が文を出した入力 %d 回のうち、日本語でない文があったのは %d 回です。"
-        % (total, hits)
+        "そのうち、最後の返答にあったのは %d 回です。" % (total, hits, final_hits)
     )
     return failed
 
@@ -656,12 +729,16 @@ _CASES = [
     ("Linux のパス", "/home/name/one/two/three.txt", None),
 ]
 
-# (名前, config.json の中身, 期待する mode, 注意に入る言葉)
+# (名前, config.json の中身, 期待する mode と target, 注意に入る言葉)
 _CONFIG_CASES = [
-    ("正しい設定", '{"mode": "off", "log_text": false}', "off", ()),
-    ("壊れた JSON", '{"mode": ', "shadow", ("書き方",)),
-    ("log_text が文字", '{"log_text": "true"}', "enforce", ("log_text",)),
-    ("2つとも違う", '{"mode": 1, "log_text": 1}', "shadow", ("mode", "log_text")),
+    ("正しい設定", '{"mode": "off", "log_text": false}', "off final", ()),
+    ("壊れた JSON", '{"mode": ', "shadow final", ("書き方",)),
+    ("log_text が文字", '{"log_text": "true"}', "enforce final", ("log_text",)),
+    ("2つとも違う", '{"mode": 1, "log_text": 1}', "shadow final", ("mode", "log_text")),
+    ("target が all", '{"target": "all"}', "enforce all", ()),
+    ("target が final", '{"target": "final"}', "enforce final", ()),
+    ("target が知らない値", '{"target": "mid"}', "enforce final", ("target",)),
+    ("target が文字でない", '{"target": [1]}', "enforce final", ("target",)),
 ]
 
 
@@ -711,6 +788,13 @@ def self_test():
             item = {"type": "text", "text": text}
             rows.append({"type": "assistant", "message": {"content": [item]}})
 
+        def use_tool():
+            """ツールを1回呼び、結果が返った形を足す。"""
+            item = {"type": "tool_use", "name": "Bash", "input": {}}
+            rows.append({"type": "assistant", "message": {"content": [item]}})
+            result = {"type": "tool_result", "content": "ok"}
+            rows.append({"type": "user", "message": {"content": [result]}})
+
         def call(event, last=None):
             with open(transcript, "w", encoding="utf-8") as handle_:
                 handle_.writelines(json.dumps(row) + "\n" for row in rows)
@@ -731,14 +815,26 @@ def self_test():
             inner = out.get("hookSpecificOutput", {})
             return (
                 out.get("decision")
-                or inner.get("permissionDecision")
+                or inner.get("permissionDecision")  # 断っていないことを確かめるため
                 or ("remind" if inner.get("additionalContext") else None)
             )
 
         start()
         say(_EN)
-        check("動き: 英語の後のツールを断る", call("PreToolUse") == "deny")
-        check("動き: 同じ文では二度断らない", call("PreToolUse") == "remind")
+        check("動き: 英語の後のツールは断らず念押し", call("PreToolUse") == "remind")
+        use_tool()
+        say("確かめました。")
+        check("動き: 途中の英語では停止を差し戻さない", call("Stop") is None)
+        start()
+        say(_EN)
+        use_tool()
+        say("確かめました。")
+        check("動き: 途中の英語を停止で初めて見ても通す", call("Stop") is None)
+        start()
+        say(_EN)
+        use_tool()
+        check("動き: 最後の発言の欄が途中の英語でも通す", call("Stop", _EN) is None)
+        check("動き: 記録に無い最後の英語は差し戻す", call("Stop", _ZH) == "block")
         start()
         say("Now check the second file carefully.")
         check("動き: 英語で終わる停止を差し戻す", call("Stop") == "block")
@@ -756,49 +852,146 @@ def self_test():
         got = [call("PreToolUse"), call("Stop", "確かめました。")]
         check("動き: 前のターンの英語では止めない", got == [None, None], repr(got))
 
-        # 覚えておく数より多い英文が1ターンに出ても、同じ文で断り続けない
+        # 覚えておく数より多い英文が1ターンに出ても、同じ文で差し戻し続けない
         start()
         for number in range(MAX_SEEN + 100):
             say("Now check the item number %d again." % number)
-        events = ["PreToolUse", "PreToolUse", "Stop", "Stop", "PreToolUse"]
-        got = [call(event) for event in events]
-        want = ["deny", "remind", None, None, "remind"]
-        check("動き: 英文が多くても二度断らない", got == want, repr(got))
+        got = [call("Stop"), call("Stop"), call("Stop")]
+        want = ["block", None, None]
+        check("動き: 英文が多くても同じ文で二度差し戻さない", got == want, repr(got))
 
-        # 大きなツールの結果が挟まり、ツールの前では英文まで読めないときも忘れない
+        # 途中で数えただけの英文でも、最後の返答に出たら差し戻す
         start()
-        for number in range(MAX_SEEN + 100):
-            say("Now check the item number %d again." % number)
+        say(_EN)
         got = [call("PreToolUse")]
-        result = {"type": "tool_result", "content": "x" * (PRE_TOOL_TAIL + 1000)}
-        rows.append({"type": "user", "message": {"content": [result]}})
-        say("確かめました。")
-        got += [call("PreToolUse"), call("Stop")]
-        want = ["deny", "remind", None]
-        check("動き: 短く読んだ後の停止でも二度断らない", got == want, repr(got))
+        use_tool()
+        say(_EN)
+        got += [call("Stop"), call("Stop")]
+        want = ["remind", "block", None]
+        check("動き: 途中と同じ英語で終わったら差し戻す", got == want, repr(got))
 
-        # 停止の差し戻しとツールの前の断りが交互でも、3回目は通す
+        # 最後の発言の欄が、途中の文と最後の返答をつないだ物でも、途中の文は数えない
+        start()
+        say(_EN)
+        use_tool()
+        say("確かめました。")
+        got = [call("Stop", _EN + "\n\n確かめました。")]
+        check("動き: つないだ欄の途中の英語では差し戻さない", got == [None], repr(got))
+        # ツール呼び出しの行がまだ記録に無く、記録が途中の英語で切れている形
+        start()
+        say(_EN)
+        got = [call("Stop", "確かめました。")]
+        check(
+            "動き: 記録が遅れても途中の英語では差し戻さない", got == [None], repr(got)
+        )
+
+        # 記録と欄の改行の形が違う
+        start()
+        say("調べました。\r\n" + _EN + "\r\n終わりです。")
+        got = [call("Stop", "調べました。\n" + _EN + "\n終わりです。")]
+        check(
+            "動き: 改行の形が違っても最後の英語を見つける", got == ["block"], repr(got)
+        )
+
+        # 状態を保存できないときは差し戻さない（state をファイルにして保存を失敗させる）
+        start()
+        say(_EN)
+        folder = os.path.join(root, "language-guard", "state")
+        os.rename(folder, folder + ".keep")
+        with open(folder, "w", encoding="utf-8"):
+            pass
+        got = [call("Stop") for _ in range(3)]
+        os.remove(folder)
+        os.rename(folder + ".keep", folder)
+        check("動き: 状態を保存できなければ差し戻さない", got == [None] * 3, repr(got))
+
+        # 差し戻しの後にツールを挟んでも、3回目は通す
         start()
         got = []
-        for number in range(2):
+        for number in range(3):
             say("Now check the file number %d again." % number)
             got.append(call("Stop"))
-            say("Then open the file number %d again." % number)
-            got.append(call("PreToolUse"))
             say("%d 番を確かめました。" % number)
             got.append(call("PreToolUse"))
-        want = ["block", "deny", "remind", None, "deny", "remind"]
-        check("動き: 交互でも3回目は通す", got == want, repr(got))
+            use_tool()
+        want = ["block", "remind", "block", "remind", None, "remind"]
+        check("動き: ツールを挟んでも3回目は通す", got == want, repr(got))
+
+        # 対象の設定 target。設定は呼ぶたびに書き換え、起動し直さずに効くことも見る
+        settings = os.path.join(root, "language-guard", "config.json")
+
+        def set_config(body):
+            with open(settings, "w", encoding="utf-8") as handle_:
+                handle_.write(body)
+
+        for name, body, want in (
+            ("欄なし", "{}", ["remind", None, None]),
+            ("final", '{"target": "final"}', ["remind", None, None]),
+            ("all", '{"target": "all"}', ["remind", "block", None]),
+            ("知らない値", '{"target": "mid"}', ["remind", None, None]),
+        ):
+            set_config(body)
+            start()
+            say(_EN)
+            got = [call("PreToolUse")]
+            use_tool()
+            say("確かめました。")
+            got += [call("Stop"), call("Stop")]
+            check("対象: %s の途中の英語" % name, got == want, repr(got))
+            start()
+            say(_EN)
+            check("対象: %s でも最後の英語は差し戻す" % name, call("Stop") == "block")
+        start()
+        say(_EN)
+        use_tool()
+        say("確かめました。")
+        got = []
+        for body in ("{}", '{"target": "all"}', "{}"):
+            set_config(body)
+            got.append(call("Stop"))
+        check("対象: 起動し直さずに切り替わる", got == [None, "block", None], repr(got))
+        set_config('{"target": "all"}')
+        start()
+        got = []
+        for number in range(3):
+            say("Now check the file number %d again." % number)
+            use_tool()
+            say("%d 番を確かめました。" % number)
+            got.append(call("Stop"))
+        want = ["block", "block", None]
+        check("対象: all でも続けて3回目は通す", got == want, repr(got))
+        start()
+        for number in range(MAX_SEEN + 100):
+            say("Now check the item number %d again." % number)
+            use_tool()
+        say("確かめました。")
+        got = [call("Stop") for _ in range(3)]
+        want = ["block", None, None]
+        check("対象: all で英文が多くても二度差し戻さない", got == want, repr(got))
+        start()
+        say(_EN)
+        use_tool()
+        say("確かめました。")
+        os.rename(folder, folder + ".keep")
+        with open(folder, "w", encoding="utf-8"):
+            pass
+        got = [call("Stop") for _ in range(2)]
+        os.remove(folder)
+        os.rename(folder + ".keep", folder)
+        check(
+            "対象: 保存できなければ all でも差し戻さない", got == [None] * 2, repr(got)
+        )
 
         # 設定の書き間違いを知らせる
         saved = os.environ.get("CLAUDE_CONFIG_DIR")
         os.environ["CLAUDE_CONFIG_DIR"] = root
         try:
-            for name, body, mode, words in _CONFIG_CASES:
+            for name, body, want, words in _CONFIG_CASES:
                 with open(config_path(), "w", encoding="utf-8") as handle_:
                     handle_.write(body)
                 cfg, problem = load_config()
-                ok = cfg == {"mode": mode, "log_text": False}
+                mode, target = want.split()
+                ok = cfg == {"mode": mode, "target": target, "log_text": False}
                 ok = ok and all(word in problem for word in words)
                 ok = ok and bool(problem) == bool(words)
                 check("設定: " + name, ok, repr((cfg, problem)))
